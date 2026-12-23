@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+secure_prints/
+print_codes.json
+*.log
+.DS_Store
