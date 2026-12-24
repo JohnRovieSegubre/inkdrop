@@ -5,110 +5,96 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>InkDrop Kiosk</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              orange: '#FF6B00',
-              dark: '#1A1A1A',
-              light: '#F3F4F6',
-            }
-          }
-        }
-      }
-    }
-  </script>
-  <script src="https://js.stripe.com/v3/"></script>
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 
-<body class="bg-brand-dark flex items-center justify-center min-h-screen p-4 font-sans">
-  <div class="w-full max-w-md p-8 space-y-6 bg-white rounded-lg shadow-2xl border-t-8 border-brand-orange">
-    <div id="code-container">
-      <div class="text-center mb-6">
-        <h1 class="text-4xl font-extrabold text-brand-dark tracking-tight">InkDrop</h1>
-        <p class="text-gray-500 text-sm tracking-wider uppercase">Self-Service Printing</p>
+<body class="theme-dark">
+  <div class="card card-kiosk stack-md">
+    <div id="code-container" class="stack-md">
+      <div class="text-center">
+        <h1 class="brand-title">InkDrop</h1>
+        <p class="brand-subtitle brand-subtitle-muted">Self-Service Printing</p>
       </div>
-      <p class="text-center text-gray-800 font-medium">Enter your 6-digit code to start.</p>
-      <input id="code-input"
-        inputmode="numeric"
-        class="w-full mt-6 p-4 text-center text-4xl font-mono tracking-widest border-2 border-gray-300 rounded focus:border-brand-orange focus:ring-brand-orange focus:outline-none placeholder-gray-300"
-        maxlength="6" placeholder="000000" />
-      <button id="fetch-job-button"
-        class="mt-6 w-full px-4 py-4 bg-brand-orange text-white text-xl font-bold rounded shadow-lg hover:bg-orange-600 transition-transform transform active:scale-95">Get
-        Print Job</button>
+      <p class="text-center font-semibold text-dark">Enter your 6-digit code to start.</p>
+      <input id="code-input" inputmode="numeric" class="code-input" maxlength="6" placeholder="000000" />
+      <button id="fetch-job-button" type="button" class="btn btn-primary btn-full btn-lg">Get Print Job</button>
     </div>
 
-    <div id="options-container" style="display:none;">
-      <div class="flex items-center justify-between">
-        <h2 class="text-xl font-bold">Customize Your Print</h2>
-        <button id="cancel-job-button" type="button" class="text-sm text-gray-500 hover:text-gray-800 underline">Change Code</button>
+    <div id="options-container" class="stack-sm" hidden>
+      <div class="row-between">
+        <h2 class="section-title">Customize Your Print</h2>
+        <button id="cancel-job-button" type="button" class="btn-link">Change Code</button>
       </div>
-      <p class="mt-2 text-sm text-gray-700 break-words">File: <span id="filename-display" class="font-semibold"></span></p>
-      <p class="text-sm text-gray-700">Pages: <span id="pages-display" class="font-semibold"></span></p>
+      <p class="body-sm break-words">File: <span id="filename-display" class="font-semibold text-dark"></span></p>
+      <p class="body-sm">Pages: <span id="pages-display" class="font-semibold text-dark"></span></p>
 
-      <label class="block mt-3 text-sm font-medium">Copies</label>
-      <div class="flex items-center mt-1">
-        <button id="copies-decrement" type="button" class="px-3 py-1 bg-gray-200 rounded font-bold">-</button>
-        <input id="copies-input" value="1" readonly class="w-20 text-center mx-2 p-2 border rounded" />
-        <button id="copies-increment" type="button" class="px-3 py-1 bg-gray-200 rounded font-bold">+</button>
+      <div>
+        <label class="label">Copies</label>
+        <div class="row-center">
+          <button id="copies-decrement" type="button" class="btn btn-stepper">-</button>
+          <input id="copies-input" value="1" readonly class="copies-input" />
+          <button id="copies-increment" type="button" class="btn btn-stepper">+</button>
+        </div>
       </div>
 
-      <label class="block mt-3 text-sm font-medium">Color</label>
-      <select id="color-select" class="w-full p-2 border rounded mt-1">
-        <option value="bw">Black &amp; White</option>
-        <option value="color">Color</option>
-      </select>
+      <div>
+        <label for="color-select" class="label">Color</label>
+        <select id="color-select" class="select-input">
+          <option value="bw">Black &amp; White</option>
+          <option value="color">Color</option>
+        </select>
+      </div>
 
-      <label class="block mt-3 text-sm font-medium">Paper Size</label>
-      <select id="paper-select" class="w-full p-2 border rounded mt-1">
-        <option value="letter">Letter (8.5x11)</option>
-        <option value="legal">Legal (8.5x14)</option>
-      </select>
+      <div>
+        <label for="paper-select" class="label">Paper Size</label>
+        <select id="paper-select" class="select-input">
+          <option value="letter">Letter (8.5x11)</option>
+          <option value="legal">Legal (8.5x14)</option>
+        </select>
+      </div>
 
-      <div class="mt-3">
-        <label class="inline-flex items-center gap-2 text-sm">
+      <div>
+        <label class="checkbox-row">
           <input id="duplex-toggle" type="checkbox" />
           <span>Double-sided (Duplex)</span>
         </label>
-        <p id="duplex-hint" class="text-xs text-gray-400 mt-0.5" style="display:none;">Requires 2 or more pages.</p>
+        <p id="duplex-hint" class="hint hint-muted" hidden>Requires 2 or more pages.</p>
       </div>
 
-      <div class="mt-4 text-center">
-        <div>Total: <span id="total-price-display" class="text-2xl font-bold">$0.50</span></div>
-        <p class="text-xs text-gray-400">Minimum charge $0.50 CAD</p>
+      <div class="text-center">
+        <div>Total: <span id="total-price-display" class="total-amount">$0.50</span></div>
+        <p class="hint hint-muted">Minimum charge $0.50 CAD</p>
       </div>
 
-      <button id="proceed-to-payment-button" type="button" class="mt-4 w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded">Proceed to
-        Payment</button>
+      <button id="proceed-to-payment-button" type="button" class="btn btn-green btn-full btn-lg">Proceed to Payment</button>
     </div>
 
-    <div id="payment-container" style="display:none;">
-      <div class="flex items-center justify-between">
-        <h2 class="text-xl font-bold">Complete Payment</h2>
-        <button id="back-to-options-button" type="button" class="text-sm text-gray-500 hover:text-gray-800 underline">&larr; Back</button>
+    <div id="payment-container" class="stack-md" hidden>
+      <div class="row-between">
+        <h2 class="section-title">Complete Payment</h2>
+        <button id="back-to-options-button" type="button" class="btn-link">&larr; Back</button>
       </div>
-      <div class="mt-2">Final Amount: <span id="final-amount-display" class="font-bold"></span></div>
-      <form id="payment-form">
-        <div id="payment-element" class="mt-3 p-3 border rounded"></div>
-        <button id="pay-button" type="submit" class="mt-4 w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded disabled:opacity-50">Pay and Print</button>
+      <div>Final Amount: <span id="final-amount-display" class="text-strong"></span></div>
+      <form id="payment-form" class="stack-md">
+        <div id="payment-element" class="payment-box"></div>
+        <button id="pay-button" type="submit" class="btn btn-green btn-full btn-lg">Pay and Print</button>
       </form>
     </div>
 
-    <div id="done-container" style="display:none;" class="text-center space-y-4">
-      <h2 class="text-2xl font-bold text-green-600">Printed Successfully!</h2>
-      <p class="text-sm text-gray-600">Your document has been sent to the printer and securely deleted.</p>
-      <button id="new-job-button" type="button" class="w-full px-4 py-3 bg-brand-orange hover:bg-orange-600 text-white font-bold rounded">Start New Print Job</button>
-      <p id="reset-countdown" class="text-xs text-gray-400"></p>
+    <div id="done-container" class="text-center stack-md" hidden>
+      <h2 class="success-title">Printed Successfully!</h2>
+      <p class="body-sm">Your document has been sent to the printer and securely deleted.</p>
+      <button id="new-job-button" type="button" class="btn btn-primary btn-full btn-lg">Start New Print Job</button>
+      <p id="reset-countdown" class="hint hint-muted"></p>
     </div>
 
-    <div id="message-area" class="mt-4 text-center text-sm"></div>
+    <div id="message-area" class="message"></div>
   </div>
 
   <script>
-    let stripe, elements, paymentElementInstance = null;
+    let stripe = null;
+    let elements = null;
+    let paymentElementInstance = null;
     let mockPayments = false;
     let configReady = false;
     let pricing = { bw: 25, color: 50, legalMultiplier: 1.25, duplexDiscount: 0.95 };
@@ -145,6 +131,38 @@
       messageArea: document.getElementById('message-area'),
     };
 
+    function loadStripeSdk(timeoutMs = 8000) {
+      if (typeof window.Stripe === 'function') return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://js.stripe.com/v3/';
+        script.async = true;
+        const timer = setTimeout(() => {
+          script.remove();
+          reject(new Error('Stripe payment library timed out. Check internet connection.'));
+        }, timeoutMs);
+        script.onload = () => {
+          clearTimeout(timer);
+          if (typeof window.Stripe === 'function') resolve();
+          else reject(new Error('Stripe payment library did not initialize.'));
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error('Stripe payment library failed to load. Check internet connection.'));
+        };
+        document.head.appendChild(script);
+      });
+    }
+
+    function unmountPaymentElement() {
+      if (paymentElementInstance && typeof paymentElementInstance.unmount === 'function') {
+        try { paymentElementInstance.unmount(); } catch (_) {}
+      }
+      paymentElementInstance = null;
+      elements = null;
+      ui.paymentElement.innerHTML = '';
+    }
+
     function resetKiosk() {
       if (resetTimer) {
         clearInterval(resetTimer);
@@ -159,26 +177,16 @@
       ui.paperSelect.value = 'letter';
       ui.duplexToggle.checked = false;
       ui.duplexToggle.disabled = false;
-      ui.duplexHint.style.display = 'none';
-      ui.paymentElement.innerHTML = '';
+      ui.duplexHint.hidden = true;
       ui.payButton.disabled = false;
       ui.proceedBtn.disabled = false;
       ui.fetchJobButton.disabled = false;
-      ui.optionsContainer.style.display = 'none';
-      ui.paymentContainer.style.display = 'none';
-      ui.doneContainer.style.display = 'none';
-      ui.codeContainer.style.display = 'block';
+      ui.optionsContainer.hidden = true;
+      ui.paymentContainer.hidden = true;
+      ui.doneContainer.hidden = true;
+      ui.codeContainer.hidden = false;
       showMessage('', 'clear');
       ui.codeInput.focus();
-    }
-
-    function unmountPaymentElement() {
-      if (paymentElementInstance && typeof paymentElementInstance.unmount === 'function') {
-        try { paymentElementInstance.unmount(); } catch (_) {}
-      }
-      paymentElementInstance = null;
-      elements = null;
-      ui.paymentElement.innerHTML = '';
     }
 
     async function loadConfig() {
@@ -193,10 +201,8 @@
           if (!j.publishableKey) {
             return showMessage('Server configuration missing valid Stripe publishable key.', 'error');
           }
-          if (typeof Stripe !== 'function') {
-            return showMessage('Stripe payment library failed to load. Check internet connection.', 'error');
-          }
-          stripe = Stripe(j.publishableKey);
+          await loadStripeSdk();
+          stripe = window.Stripe(j.publishableKey);
         }
         configReady = true;
       } catch (err) {
@@ -214,11 +220,11 @@
       ui.cancelJobButton.addEventListener('click', resetKiosk);
       ui.newJobButton.addEventListener('click', resetKiosk);
       ui.backToOptionsButton.addEventListener('click', () => {
-        ui.paymentContainer.style.display = 'none';
+        ui.paymentContainer.hidden = true;
         unmountPaymentElement();
         ui.payButton.disabled = false;
         ui.proceedBtn.disabled = false;
-        ui.optionsContainer.style.display = 'block';
+        ui.optionsContainer.hidden = false;
         showMessage('', 'clear');
       });
       ui.copiesDec.addEventListener('click', () => {
@@ -270,14 +276,14 @@
         if (j.numPages <= 1) {
           ui.duplexToggle.checked = false;
           ui.duplexToggle.disabled = true;
-          ui.duplexHint.style.display = 'block';
+          ui.duplexHint.hidden = false;
         } else {
           ui.duplexToggle.disabled = false;
-          ui.duplexHint.style.display = 'none';
+          ui.duplexHint.hidden = true;
         }
 
-        ui.codeContainer.style.display = 'none';
-        ui.optionsContainer.style.display = 'block';
+        ui.codeContainer.hidden = true;
+        ui.optionsContainer.hidden = false;
         updateTotal();
         showMessage('', 'clear');
       } catch (err) {
@@ -313,7 +319,7 @@
         if (j.mock || mockPayments) {
           mockPayments = Boolean(j.mock || mockPayments);
           ui.paymentElement.innerHTML =
-            '<p class="text-sm text-amber-700 bg-amber-50 p-3 rounded">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
+            '<p class="mock-banner">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
         } else {
           elements = stripe.elements({ clientSecret: j.clientSecret });
           paymentElementInstance = elements.create('payment');
@@ -321,8 +327,8 @@
         }
 
         ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
-        ui.optionsContainer.style.display = 'none';
-        ui.paymentContainer.style.display = 'block';
+        ui.optionsContainer.hidden = true;
+        ui.paymentContainer.hidden = false;
         showMessage('', 'clear');
       } catch (err) {
         showMessage('Network error while creating payment. Please try again.', 'error');
@@ -349,8 +355,8 @@
         const jr = await pr.json().catch(() => ({}));
         if (!pr.ok) throw new Error(jr.error || 'Print failed');
 
-        ui.paymentContainer.style.display = 'none';
-        ui.doneContainer.style.display = 'block';
+        ui.paymentContainer.hidden = true;
+        ui.doneContainer.hidden = false;
         showMessage('', 'clear');
 
         let secs = 8;
@@ -372,10 +378,12 @@
     function showMessage(msg, type = 'info') {
       ui.messageArea.textContent = msg;
       ui.messageArea.className = type === 'error'
-        ? 'mt-4 text-center text-sm text-red-600'
+        ? 'message message-error'
         : type === 'success'
-        ? 'mt-4 text-center text-sm text-green-600'
-        : 'mt-4 text-center text-sm text-gray-600';
+        ? 'message message-success'
+        : type === 'info'
+        ? 'message message-info'
+        : 'message';
     }
 
     function setLoading(loading) {

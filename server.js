@@ -22,6 +22,7 @@ const express = require('express');
 const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
+const { getPrinterConfig, checkPrinterReady, sendPrintJob } = require('./printer');
 
 const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
 function hasRealStripeSecretKey() {
@@ -234,7 +235,18 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 // --- routes ---
 // GET /health -> lightweight uptime check
 app.get('/health', (req, res) => {
-	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, uptimeSec: Math.round(process.uptime()) });
+	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, printerMode: getPrinterConfig().mode, uptimeSec: Math.round(process.uptime()) });
+});
+
+// GET /printer/status -> check cabinet printer readiness (IPP Get-Printer-Attributes or simulate/pjl status)
+app.get('/printer/status', async (req, res) => {
+	try {
+		const status = await checkPrinterReady();
+		res.status(status.ready ? 200 : 503).json(status);
+	} catch (err) {
+		console.error('Printer status check failed:', err.message);
+		res.status(503).json({ ready: false, mode: getPrinterConfig().mode, error: err.message });
+	}
 });
 
 // GET /config -> publishable key + pricing for kiosk
@@ -402,6 +414,23 @@ app.post('/create-payment-intent', async (req, res) => {
 		});
 	}
 
+	// Pre-flight cabinet printer check in IPP mode before charging customer
+	if (getPrinterConfig().mode === 'ipp') {
+		try {
+			const printerStatus = await checkPrinterReady();
+			if (!printerStatus.ready) {
+				return res.status(503).json({
+					error: 'Cabinet printer is currently unavailable or needs attention. You have not been charged.',
+					printerStatus,
+				});
+			}
+		} catch (statusErr) {
+			return res.status(503).json({
+				error: 'Could not reach the cabinet printer. You have not been charged.',
+			});
+		}
+	}
+
 	// Check existing PaymentIntent before creating a new one to prevent double charges
 	if (job.paymentIntentId && !String(job.paymentIntentId).startsWith('pi_mock_')) {
 		try {
@@ -490,16 +519,12 @@ app.post('/print', async (req, res) => {
 			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
 
-		// --- ARCHITECTURE V2: IP PRINTING SIMULATION ---
-		const PRINTER_IP = process.env.PRINTER_IP || '192.168.1.50';
-		const PRINTER_PORT = parseInt(process.env.PRINTER_PORT || '9100', 10) || 9100;
-
-		console.log(`[Architecture V2] Connecting to Printer at ${PRINTER_IP}:${PRINTER_PORT}...`);
-		console.log(`[Architecture V2] Streaming ${job.numPages} page(s) job "${job.originalName || job.filename}" with options:`, printOptions);
-
-		const simDelayMs = process.env.NODE_ENV === 'test' ? 10 : 1500;
-		await new Promise((resolve) => setTimeout(resolve, simDelayMs));
-		console.log('[Architecture V2] Print job sent successfully!');
+		// Send PDF + printOptions via IPP (primary), PJL/9100 (fallback), or simulate
+		const pdfBuffer = fs.readFileSync(filePath);
+		const printResult = await sendPrintJob(pdfBuffer, {
+			jobName: job.originalName || job.filename,
+			printOptions,
+		});
 
 		try { fs.unlinkSync(filePath); } catch (e) { console.warn('Could not delete file:', e); }
 		// Re-read after await so concurrent uploads/updates are never overwritten
@@ -507,7 +532,12 @@ app.post('/print', async (req, res) => {
 		delete latestCodes[rawCode];
 		writeCodes(latestCodes);
 
-		res.json({ success: true, message: 'Sent to IP Printer', printOptions });
+		res.json({
+			success: true,
+			message: printResult.message,
+			protocol: printResult.protocol,
+			printOptions,
+		});
 	} catch (err) {
 		console.error('Printing error:', err);
 		res.status(500).json({ error: 'Failed to send to printer.' });

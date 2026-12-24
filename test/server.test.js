@@ -243,3 +243,118 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(oj.numPages, 1);
 	});
 });
+
+describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
+	const http = require('node:http');
+	const {
+		IPP_OP_GET_PRINTER_ATTRIBUTES,
+		IPP_OP_PRINT_JOB,
+		TAG_ENUM,
+		TAG_BOOLEAN,
+		TAG_KEYWORD,
+		TAG_INTEGER,
+		encodeAttr,
+		buildIppRequest,
+		parseIppResponse,
+		buildPjlJob,
+		checkPrinterReady,
+		sendPrintJob,
+	} = require('../printer');
+
+	it('builds PJL wrapper with copies, paper size, duplex binding, render mode, and PDF bytes', () => {
+		const fakePdf = Buffer.from('%PDF-1.4\n%%EOF');
+		const payload = buildPjlJob(fakePdf, {
+			copies: 3,
+			paperSize: 'Legal',
+			duplex: 'DuplexNoTumble',
+			color: 'color',
+		}).toString('ascii');
+
+		assert.match(payload, /@PJL SET COPIES=3\r\n/);
+		assert.match(payload, /@PJL SET PAPER=LEGAL\r\n/);
+		assert.match(payload, /@PJL SET DUPLEX=ON\r\n/);
+		assert.match(payload, /@PJL SET BINDING=LONGEDGE\r\n/);
+		assert.match(payload, /@PJL SET RENDERMODE=COLOR\r\n/);
+		assert.match(payload, /@PJL ENTER LANGUAGE=PDF\r\n%PDF-1\.4/);
+		assert.match(payload, /@PJL EOJ NAME="InkDrop"/);
+	});
+
+	it('sends IPP Get-Printer-Attributes and Print-Job to a local mock IPP server', async () => {
+		const received = [];
+		const mockIpp = http.createServer((req, res) => {
+			const chunks = [];
+			req.on('data', (c) => chunks.push(c));
+			req.on('end', () => {
+				const buf = Buffer.concat(chunks);
+				const opId = buf.readUInt16BE(2);
+				received.push({ opId, contentType: req.headers['content-type'], length: buf.length, body: buf });
+
+				if (opId === IPP_OP_GET_PRINTER_ATTRIBUTES) {
+					const reply = Buffer.concat([
+						Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+						Buffer.from([0x01]),
+						Buffer.from([0x04]),
+						encodeAttr(TAG_ENUM, 'printer-state', 3),
+						encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+						encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'none'),
+						Buffer.from([0x03]),
+					]);
+					res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+					return res.end(reply);
+				}
+
+				if (opId === IPP_OP_PRINT_JOB) {
+					const reply = Buffer.concat([
+						Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+						Buffer.from([0x01]),
+						Buffer.from([0x02]),
+						encodeAttr(TAG_INTEGER, 'job-id', 42),
+						Buffer.from([0x03]),
+					]);
+					res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+					return res.end(reply);
+				}
+
+				res.writeHead(400);
+				res.end();
+			});
+		});
+
+		await new Promise((resolve) => mockIpp.listen(0, '127.0.0.1', resolve));
+		try {
+			const port = mockIpp.address().port;
+			const cfg = { mode: 'ipp', ip: '127.0.0.1', port, uri: `ipp://127.0.0.1:${port}/ipp/print`, allowInsecureTls: false };
+
+			const health = await checkPrinterReady(cfg);
+			assert.equal(health.ready, true);
+			assert.equal(health.state, 3);
+
+			const pdf = Buffer.from('%PDF-1.4\n%%EOF');
+			const out = await sendPrintJob(pdf, {
+				jobName: 'resume.pdf',
+				printOptions: { copies: 2, paperSize: 'Legal', duplex: 'DuplexNoTumble', color: 'color' },
+			}, cfg);
+			assert.equal(out.protocol, 'ipp');
+			assert.equal(out.jobId, 42);
+			assert.equal(received.length, 2);
+			assert.equal(received[1].contentType, 'application/ipp');
+			const parsedReq = parseIppResponse(received[1].body);
+			assert.equal(parsedReq.attributes.job.copies, 2);
+			assert.equal(parsedReq.attributes.job.sides, 'two-sided-long-edge');
+			assert.equal(parsedReq.attributes.job.media, 'na_legal_8.5x14in');
+			assert.equal(parsedReq.attributes.job['print-color-mode'], 'color');
+		} finally {
+			await new Promise((resolve) => mockIpp.close(resolve));
+		}
+	});
+
+	it('has zero Tailwind Play CDN or static external stylesheet references in public/', () => {
+		const publicDir = path.join(__dirname, '..', 'public');
+		for (const file of ['index.html', 'kiosk.html', 'styles.css']) {
+			const content = fs.readFileSync(path.join(publicDir, file), 'utf8');
+			assert.doesNotMatch(content, /cdn\.tailwindcss\.com/i, `${file} must not load Tailwind Play CDN`);
+			assert.doesNotMatch(content, /<script[^>]+src=["']https?:\/\//i, `${file} must not statically load external scripts`);
+			assert.doesNotMatch(content, /<link[^>]+href=["']https?:\/\//i, `${file} must not load external stylesheets`);
+		}
+	});
+});
