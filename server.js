@@ -76,6 +76,19 @@ const upload = multer({
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const RATE_MAX_HITS = parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20;
 const lookupHits = new Map();
+const printingCodes = new Set();
+
+function pruneLookupHits() {
+	const now = Date.now();
+	for (const [ip, hits] of lookupHits.entries()) {
+		const recent = hits.filter((ts) => now - ts < RATE_WINDOW_MS);
+		if (recent.length === 0) {
+			lookupHits.delete(ip);
+		} else {
+			lookupHits.set(ip, recent);
+		}
+	}
+}
 
 function isRateLimited(ip) {
 	const now = Date.now();
@@ -108,7 +121,8 @@ function readCodes() {
 }
 
 function writeCodes(codes) {
-	const tmpFile = `${PRINT_CODES_FILE}.${process.pid}.${Date.now()}.tmp`;
+	const suffix = crypto.randomBytes(4).toString('hex');
+	const tmpFile = `${PRINT_CODES_FILE}.${process.pid}.${Date.now()}.${suffix}.tmp`;
 	fs.writeFileSync(tmpFile, JSON.stringify(codes, null, 2), 'utf8');
 	fs.renameSync(tmpFile, PRINT_CODES_FILE);
 }
@@ -124,6 +138,7 @@ function generateUniquePrintCode(codes) {
 }
 
 function cleanupExpiredJobs() {
+	pruneLookupHits();
 	const codes = readCodes();
 	const now = Date.now();
 	let changed = false;
@@ -156,8 +171,9 @@ function isImageFile(mimetype) {
 
 // Helper: convert image buffer to single-page PDF buffer
 async function convertImageToPdf(imageBuffer) {
-	const pngBuffer = await sharp(imageBuffer).png().toBuffer();
-	const metadata = await sharp(imageBuffer).metadata();
+	const MAX_IMAGE_PIXELS = 40_000_000;
+	const metadata = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
+	const pngBuffer = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS }).png().toBuffer();
 	const width = metadata.width || 612;
 	const height = metadata.height || 792;
 
@@ -311,8 +327,8 @@ app.post('/create-payment-intent', async (req, res) => {
 		return res.status(400).json({ error: 'Paper size must be either "letter" or "legal".' });
 	}
 
-	const isColor = Boolean(req.body?.isColor);
-	const requestedDuplex = Boolean(req.body?.isDuplex);
+	const isColor = req.body?.isColor === true;
+	const requestedDuplex = req.body?.isDuplex === true;
 
 	const codes = readCodes();
 	const job = codes[rawCode];
@@ -344,12 +360,20 @@ app.post('/create-payment-intent', async (req, res) => {
 		});
 	}
 
-	// Cancel any orphaned previous Stripe PaymentIntent if the user went back and edited options
+	// Check existing PaymentIntent before creating a new one to prevent double charges
 	if (job.paymentIntentId && !String(job.paymentIntentId).startsWith('pi_mock_')) {
 		try {
-			await stripe.paymentIntents.cancel(job.paymentIntentId);
+			const existingPi = await stripe.paymentIntents.retrieve(job.paymentIntentId);
+			if (existingPi.status === 'succeeded') {
+				return res.status(409).json({
+					error: 'Payment already succeeded for this print code. Proceed to print instead of paying again.',
+				});
+			}
+			if (existingPi.status !== 'canceled') {
+				await stripe.paymentIntents.cancel(job.paymentIntentId);
+			}
 		} catch (cancelErr) {
-			console.warn('Could not cancel previous PaymentIntent:', cancelErr.message);
+			console.warn('Could not verify/cancel previous PaymentIntent:', cancelErr.message);
 		}
 	}
 
@@ -367,8 +391,13 @@ app.post('/create-payment-intent', async (req, res) => {
 			},
 		});
 
-		job.paymentIntentId = paymentIntent.id;
-		writeCodes(codes);
+		// Re-read after await so concurrent uploads/updates are never overwritten
+		const latestCodes = readCodes();
+		if (!latestCodes[rawCode]) {
+			return res.status(404).json({ error: 'Print job expired or was removed.' });
+		}
+		latestCodes[rawCode].paymentIntentId = paymentIntent.id;
+		writeCodes(latestCodes);
 
 		res.json({ clientSecret: paymentIntent.client_secret, finalAmount: finalAmountInCents, mock: false });
 	} catch (err) {
@@ -391,6 +420,11 @@ app.post('/print', async (req, res) => {
 
 	const filePath = path.join(uploadsDir, path.basename(job.filename));
 	if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found.' });
+
+	if (printingCodes.has(rawCode)) {
+		return res.status(409).json({ error: 'This print job is already printing. Please wait.' });
+	}
+	printingCodes.add(rawCode);
 
 	try {
 		let metadata = {};
@@ -425,13 +459,17 @@ app.post('/print', async (req, res) => {
 		console.log('[Architecture V2] Print job sent successfully!');
 
 		try { fs.unlinkSync(filePath); } catch (e) { console.warn('Could not delete file:', e); }
-		delete codes[rawCode];
-		writeCodes(codes);
+		// Re-read after await so concurrent uploads/updates are never overwritten
+		const latestCodes = readCodes();
+		delete latestCodes[rawCode];
+		writeCodes(latestCodes);
 
 		res.json({ success: true, message: 'Sent to IP Printer', printOptions });
 	} catch (err) {
 		console.error('Printing error:', err);
 		res.status(500).json({ error: 'Failed to send to printer.' });
+	} finally {
+		printingCodes.delete(rawCode);
 	}
 });
 

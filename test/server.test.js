@@ -162,4 +162,51 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(upJson.isImage, true);
 		assert.equal(upJson.originalName, 'photo.png');
 	});
+
+	it('treats string "false" booleans as false and rejects concurrent duplicate /print calls', async () => {
+		const pdfDoc = await PDFDocument.create();
+		pdfDoc.addPage([612, 792]);
+		pdfDoc.addPage([612, 792]);
+		const pdfBytes = await pdfDoc.save();
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'race-check.pdf');
+		const up = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(up.status, 200);
+		const upJson = await up.json();
+
+		const pi = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				printCode: upJson.printCode,
+				copies: 1,
+				isColor: 'false',
+				isDuplex: 'false',
+				paperSize: 'letter',
+			}),
+		});
+		assert.equal(pi.status, 200);
+
+		const [pr1, pr2] = await Promise.all([
+			fetch(`${baseUrl}/print`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ printCode: upJson.printCode }),
+			}),
+			fetch(`${baseUrl}/print`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ printCode: upJson.printCode }),
+			}),
+		]);
+
+		const statuses = [pr1.status, pr2.status].sort((a, b) => a - b);
+		assert.deepEqual(statuses, [200, 409]);
+
+		const okRes = pr1.status === 200 ? pr1 : pr2;
+		const okJson = await okRes.json();
+		assert.equal(okJson.printOptions.color, 'monochrome');
+		assert.equal(okJson.printOptions.duplex, 'None');
+	});
 });
