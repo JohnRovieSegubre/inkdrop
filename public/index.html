@@ -4,7 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>InkDrop - Your Printer, Anywhere</title>
-    <!-- Include Tailwind CSS for styling -->
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
@@ -12,8 +11,8 @@
           extend: {
             colors: {
               brand: {
-                orange: '#FF6B00', // High visibility orange
-                dark: '#1A1A1A',   // Minimalist dark grey
+                orange: '#FF6B00',
+                dark: '#1A1A1A',
                 light: '#F3F4F6',
               }
             }
@@ -22,92 +21,113 @@
       }
     </script>
 </head>
-<body class="bg-brand-light flex items-center justify-center h-screen font-sans">
+<body class="bg-brand-light flex items-center justify-center min-h-screen p-4 font-sans">
     <div id="upload-container" class="w-full max-w-lg p-8 space-y-6 bg-white rounded-lg shadow-xl border-t-4 border-brand-orange">
         <div class="text-center">
              <h1 class="text-4xl font-extrabold text-brand-dark tracking-tight">InkDrop</h1>
              <p class="text-sm font-medium text-brand-orange uppercase tracking-wider mt-1">Your Printer, Anywhere.</p>
         </div>
-        <p class="text-center text-gray-600">Upload your PDF document to get a secure print code.</p>
-        
-        <!-- File upload form -->
+        <p class="text-center text-gray-600">Upload a PDF or photo to get a secure 6-digit print code.</p>
+
         <form id="upload-form" class="space-y-6">
             <div>
-                <label for="file-input" class="block mb-2 text-sm font-medium text-gray-700">Choose a PDF file</label>
-                <input type="file" id="file-input" name="file" accept=".pdf" required class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-orange-50 file:text-brand-orange hover:file:bg-orange-100 transition-colors"/>
+                <label for="file-input" class="block mb-2 text-sm font-medium text-gray-700">Choose a PDF or image (JPG, PNG, WebP)</label>
+                <input
+                    type="file"
+                    id="file-input"
+                    name="file"
+                    accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp"
+                    required
+                    class="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-orange-50 file:text-brand-orange hover:file:bg-orange-100 transition-colors"
+                />
             </div>
-            <button type="submit" class="w-full px-4 py-3 text-white bg-brand-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-brand-orange focus:ring-opacity-50 font-bold text-lg shadow-lg transform transition hover:-translate-y-0.5">
+            <button
+                type="submit"
+                id="upload-button"
+                class="w-full px-4 py-3 text-white bg-brand-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-brand-orange focus:ring-opacity-50 font-bold text-lg shadow-lg transform transition hover:-translate-y-0.5 disabled:opacity-50"
+            >
                 Get Print Code
             </button>
         </form>
-        <!-- Area to display messages or loading indicators -->
-        <div id="message-area" class="text-center"></div>
+        <div id="message-area" class="text-center text-sm"></div>
     </div>
 
-    <!-- This container will be shown after a successful upload -->
-    <div id="result-container" style="display: none;" class="w-full max-w-lg p-8 text-center bg-white rounded-lg shadow-md">
+    <div id="result-container" style="display: none;" class="w-full max-w-lg p-8 text-center bg-white rounded-lg shadow-xl border-t-4 border-green-500 space-y-4">
         <h2 class="text-2xl font-bold text-green-600">Upload Successful!</h2>
-        <p class="mt-4 text-gray-600">Take this code to the kiosk to customize and print your document:</p>
-        <div id="print-code" class="my-4 text-5xl font-bold text-gray-800 tracking-widest bg-gray-100 p-4 rounded-lg"></div>
-        <p class="text-sm text-gray-500">Pages detected: <span id="pages-count" class="font-semibold text-gray-700"></span> &middot; You'll choose copies, color, and paper size at the kiosk.</p>
+        <p class="text-gray-600">Take this code to the kiosk to customize and print your document:</p>
+        <div id="print-code" class="my-4 text-5xl font-bold font-mono text-gray-800 tracking-widest bg-gray-100 p-4 rounded-lg"></div>
+        <p class="text-sm text-gray-600">
+            <span id="uploaded-filename" class="font-medium text-gray-800"></span>
+            &middot; Pages detected: <span id="pages-count" class="font-semibold text-gray-800"></span>
+        </p>
+        <p class="text-xs text-gray-500">You'll choose copies, color, paper size, and pay at the kiosk.</p>
+        <button
+            type="button"
+            id="upload-another-button"
+            class="mt-2 px-5 py-2 text-sm font-semibold text-brand-orange bg-orange-50 rounded-md hover:bg-orange-100 transition-colors"
+        >
+            Upload Another File
+        </button>
     </div>
 
     <script>
-        // Get references to the form and message area
         const uploadForm = document.getElementById('upload-form');
         const fileInput = document.getElementById('file-input');
+        const uploadButton = document.getElementById('upload-button');
         const messageArea = document.getElementById('message-area');
         const uploadContainer = document.getElementById('upload-container');
         const resultContainer = document.getElementById('result-container');
         const printCodeDisplay = document.getElementById('print-code');
         const pagesCountDisplay = document.getElementById('pages-count');
+        const uploadedFilenameDisplay = document.getElementById('uploaded-filename');
+        const uploadAnotherButton = document.getElementById('upload-another-button');
 
-        // Handle the file upload form submission
+        uploadAnotherButton.addEventListener('click', () => {
+            uploadForm.reset();
+            messageArea.textContent = '';
+            resultContainer.style.display = 'none';
+            uploadContainer.style.display = 'block';
+        });
+
         uploadForm.addEventListener('submit', async (event) => {
-            event.preventDefault(); // Prevent the default form submission
-
-            // Show a loading message
+            event.preventDefault();
             messageArea.textContent = 'Uploading and processing your file...';
-            messageArea.className = 'text-blue-600';
+            messageArea.className = 'text-center text-sm text-blue-600';
 
-            // Get the file from the input
             const file = fileInput.files[0];
             if (!file) {
                 messageArea.textContent = 'Please select a file.';
-                messageArea.className = 'text-red-600';
+                messageArea.className = 'text-center text-sm text-red-600';
                 return;
             }
 
-            // Create a FormData object to send the file
             const formData = new FormData();
             formData.append('file', file);
+            uploadButton.disabled = true;
 
             try {
-                // Send the file to the server's /upload endpoint
                 const response = await fetch('/upload', {
                     method: 'POST',
                     body: formData,
                 });
 
+                const result = await response.json().catch(() => ({}));
                 if (!response.ok) {
-                    throw new Error('Server responded with an error.');
+                    throw new Error(result.error || 'Server responded with an error.');
                 }
 
-                // Get the JSON response from the server
-                const result = await response.json();
-
-                // Display the results
                 printCodeDisplay.textContent = result.printCode;
+                uploadedFilenameDisplay.textContent = result.originalName || file.name;
                 pagesCountDisplay.textContent = result.numPages ?? '—';
-                
-                // Hide the upload form and show the result
+
                 uploadContainer.style.display = 'none';
                 resultContainer.style.display = 'block';
-
             } catch (error) {
                 console.error('Upload error:', error);
-                messageArea.textContent = 'An error occurred during upload. Please try again.';
-                messageArea.className = 'text-red-600';
+                messageArea.textContent = error.message || 'An error occurred during upload. Please try again.';
+                messageArea.className = 'text-center text-sm text-red-600';
+            } finally {
+                uploadButton.disabled = false;
             }
         });
     </script>

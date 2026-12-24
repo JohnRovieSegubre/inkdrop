@@ -2,6 +2,8 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
+
 const projectEnv = path.join(__dirname, '.env');
 if (fs.existsSync(projectEnv)) {
 	try {
@@ -12,19 +14,21 @@ if (fs.existsSync(projectEnv)) {
 } else {
 	try {
 		require('dotenv').config();
-	} catch (e) { }
+	} catch (e) {}
 }
 
 // --- dependencies (CommonJS) ---
 const express = require('express');
 const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
-const sharp = require('sharp'); // ADD THIS LINE
+const sharp = require('sharp');
+
 const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
 function hasRealStripeSecretKey() {
 	const k = (process.env.STRIPE_SECRET_KEY || '').trim();
 	return Boolean(k) && !k.includes('your_secret_key_here') && k !== 'missing_key';
 }
+
 if (MOCK_PAYMENTS) {
 	console.warn('Notice: MOCK_PAYMENTS=true — kiosk payments will run in local demo mode (no Stripe calls).');
 } else if (!hasRealStripeSecretKey()) {
@@ -32,17 +36,27 @@ if (MOCK_PAYMENTS) {
 }
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || 'missing_key');
 
-// --- app setup ---
+// --- app & config setup ---
 const app = express();
-const PORT = 3000;
+const PORT = parseInt(process.env.PORT || '3000', 10) || 3000;
+const MAX_UPLOAD_MB = Math.max(1, parseInt(process.env.MAX_UPLOAD_MB || '25', 10) || 25);
+const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const JOB_TTL_MINUTES = Math.max(5, parseInt(process.env.JOB_TTL_MINUTES || '120', 10) || 120);
+const JOB_TTL_MS = JOB_TTL_MINUTES * 60 * 1000;
+const MAX_COPIES = 99;
+const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json());
 
-// storage and files under this server folder (adjust if you prefer file-upload-app root)
-const uploadsDir = path.join(__dirname, 'secure_prints');
-if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
-const PRINT_CODES_FILE = path.join(__dirname, 'print_codes.json');
+// storage and files under this server folder
+const uploadsDir = process.env.INKDROP_UPLOADS_DIR
+	? path.resolve(process.env.INKDROP_UPLOADS_DIR)
+	: path.join(__dirname, 'secure_prints');
+if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+const PRINT_CODES_FILE = process.env.INKDROP_CODES_FILE
+	? path.resolve(process.env.INKDROP_CODES_FILE)
+	: path.join(__dirname, 'print_codes.json');
 
 // pricing from env
 const pricing = {
@@ -52,11 +66,36 @@ const pricing = {
 	duplexDiscount: parseFloat(process.env.PRICE_DISCOUNT_DUPLEX || '0.95'),
 };
 
-// multer memory storage
-const storage = multer.memoryStorage();
-const upload = multer({ storage });
+// multer memory storage with explicit file-size cap
+const upload = multer({
+	storage: multer.memoryStorage(),
+	limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
+});
 
-// helper read/write mapping
+// simple in-memory rate limiter for /get-job-details (20 requests / 5 min per IP)
+const RATE_WINDOW_MS = 5 * 60 * 1000;
+const RATE_MAX_HITS = parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20;
+const lookupHits = new Map();
+
+function isRateLimited(ip) {
+	const now = Date.now();
+	const recent = (lookupHits.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+	if (recent.length >= RATE_MAX_HITS) {
+		lookupHits.set(ip, recent);
+		return true;
+	}
+	recent.push(now);
+	lookupHits.set(ip, recent);
+	return false;
+}
+
+// helper: sanitize uploaded display filename
+function sanitizeOriginalName(rawName, fallback) {
+	const base = path.basename(String(rawName || '')).replace(/[\r\n\t\x00-\x1f]/g, '').trim();
+	return (base || fallback).slice(0, 120);
+}
+
+// helper: read/write mapping atomically (temp file + rename)
 function readCodes() {
 	try {
 		if (fs.existsSync(PRINT_CODES_FILE)) {
@@ -67,8 +106,47 @@ function readCodes() {
 	}
 	return {};
 }
+
 function writeCodes(codes) {
-	fs.writeFileSync(PRINT_CODES_FILE, JSON.stringify(codes, null, 2), 'utf8');
+	const tmpFile = `${PRINT_CODES_FILE}.${process.pid}.${Date.now()}.tmp`;
+	fs.writeFileSync(tmpFile, JSON.stringify(codes, null, 2), 'utf8');
+	fs.renameSync(tmpFile, PRINT_CODES_FILE);
+}
+
+function generateUniquePrintCode(codes) {
+	for (let attempt = 0; attempt < 50; attempt++) {
+		const code = crypto.randomInt(100000, 1000000).toString();
+		if (!Object.prototype.hasOwnProperty.call(codes, code)) {
+			return code;
+		}
+	}
+	throw new Error('Could not generate a unique print code.');
+}
+
+function cleanupExpiredJobs() {
+	const codes = readCodes();
+	const now = Date.now();
+	let changed = false;
+
+	for (const [code, job] of Object.entries(codes)) {
+		const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
+		if (createdAt > 0 && now - createdAt > JOB_TTL_MS) {
+			if (job.filename) {
+				const fp = path.join(uploadsDir, path.basename(job.filename));
+				try {
+					if (fs.existsSync(fp)) fs.unlinkSync(fp);
+				} catch (e) {
+					console.warn('Could not delete expired file:', e.message);
+				}
+			}
+			delete codes[code];
+			changed = true;
+		}
+	}
+
+	if (changed) {
+		writeCodes(codes);
+	}
 }
 
 // Helper: check if file is an image
@@ -78,7 +156,6 @@ function isImageFile(mimetype) {
 
 // Helper: convert image buffer to single-page PDF buffer
 async function convertImageToPdf(imageBuffer) {
-	// Convert image to PNG buffer (ensures compatibility)
 	const pngBuffer = await sharp(imageBuffer).png().toBuffer();
 	const metadata = await sharp(imageBuffer).metadata();
 	const width = metadata.width || 612;
@@ -91,7 +168,6 @@ async function convertImageToPdf(imageBuffer) {
 	const scaledWidth = Math.round(width * scale);
 	const scaledHeight = Math.round(height * scale);
 
-	// Create PDF with image
 	const pdfDoc = await PDFDocument.create();
 	const page = pdfDoc.addPage([612, 792]);
 	const pngImage = await pdfDoc.embedPng(pngBuffer);
@@ -102,12 +178,26 @@ async function convertImageToPdf(imageBuffer) {
 	return await pdfDoc.save();
 }
 
+function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }) {
+	const effectiveDuplex = Boolean(isDuplex) && numPages > 1;
+	const pagePrice = isColor ? pricing.color : pricing.bw;
+	let pricePerCopy = numPages * pagePrice;
+	if (paperSize === 'legal') pricePerCopy *= pricing.legalMultiplier;
+	if (effectiveDuplex) pricePerCopy *= pricing.duplexDiscount;
+	const calculatedAmount = Math.round(pricePerCopy * copies);
+	return {
+		finalAmountInCents: Math.max(calculatedAmount, 50),
+		effectiveDuplex,
+	};
+}
+
 // --- routes ---
 // GET /config -> publishable key + pricing for kiosk
 app.get('/config', (req, res) => {
 	res.json({
 		publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || null,
 		mockPayments: MOCK_PAYMENTS,
+		maxUploadMb: MAX_UPLOAD_MB,
 		pricing: {
 			bw: pricing.bw,
 			color: pricing.color,
@@ -118,9 +208,16 @@ app.get('/config', (req, res) => {
 });
 
 // POST /upload -> store file, count pages, return printCode & numPages (no payment)
-// Replace the existing app.post('/upload', ...) with this:
-app.post('/upload', upload.single('file'), async (req, res) => {
-	if (!req.file) return res.status(400).send('No file uploaded.');
+app.post('/upload', (req, res, next) => {
+	upload.single('file')(req, res, (err) => {
+		if (!err) return next();
+		if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+			return res.status(413).json({ error: `File is too large. Maximum allowed size is ${MAX_UPLOAD_MB} MB.` });
+		}
+		return res.status(400).json({ error: err.message || 'Upload failed.' });
+	});
+}, async (req, res) => {
+	if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
 	try {
 		let pdfBuffer;
@@ -129,29 +226,43 @@ app.post('/upload', upload.single('file'), async (req, res) => {
 		const mimetype = req.file.mimetype || '';
 
 		if (mimetype === 'application/pdf') {
-			// It's a PDF — parse it directly
 			pdfBuffer = req.file.buffer;
-			const pdfDoc = await PDFDocument.load(pdfBuffer);
-			numPages = pdfDoc.getPageCount();
+			try {
+				const pdfDoc = await PDFDocument.load(pdfBuffer);
+				numPages = pdfDoc.getPageCount();
+			} catch (pdfErr) {
+				if (/encrypt/i.test(String(pdfErr?.message || ''))) {
+					return res.status(400).json({
+						error: 'This PDF is password-protected or encrypted. Please export an unlocked copy and re-upload.',
+					});
+				}
+				throw pdfErr;
+			}
 		} else if (isImageFile(mimetype)) {
-			// It's an image — convert to single-page PDF
 			isImage = true;
 			pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
 			numPages = 1;
 		} else {
-			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image.' });
+			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP).' });
 		}
 
-		const printCode = Math.floor(100000 + Math.random() * 900000).toString();
+		const codes = readCodes();
+		const printCode = generateUniquePrintCode(codes);
 		const uniqueFilename = `${Date.now()}-${printCode}.pdf`;
+		const originalName = sanitizeOriginalName(req.file.originalname, uniqueFilename);
 		const filePath = path.join(uploadsDir, uniqueFilename);
 		fs.writeFileSync(filePath, pdfBuffer);
 
-		const codes = readCodes();
-		codes[printCode] = { filename: uniqueFilename, numPages, isImage };
+		codes[printCode] = {
+			filename: uniqueFilename,
+			originalName,
+			numPages,
+			isImage,
+			createdAt: Date.now(),
+		};
 		writeCodes(codes);
 
-		res.json({ printCode, numPages, isImage });
+		res.json({ printCode, numPages, originalName, isImage });
 	} catch (err) {
 		console.error('Error processing upload:', err);
 		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
@@ -160,39 +271,68 @@ app.post('/upload', upload.single('file'), async (req, res) => {
 
 // POST /get-job-details -> kiosk fetches file metadata for code
 app.post('/get-job-details', (req, res) => {
-	const { printCode } = req.body || {};
-	if (!printCode) return res.status(400).json({ error: 'Missing printCode' });
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (isRateLimited(clientIp)) {
+		return res.status(429).json({ error: 'Too many code lookups. Please wait a few minutes and try again.' });
+	}
+
+	const rawCode = String(req.body?.printCode || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Please enter a valid 6-digit print code.' });
+	}
+
 	const codes = readCodes();
-	const job = codes[printCode];
+	const job = codes[rawCode];
 	if (!job) return res.status(404).json({ error: 'Invalid Print Code.' });
-	res.json({ filename: job.filename, numPages: job.numPages });
+
+	res.json({
+		filename: job.filename,
+		originalName: job.originalName || job.filename,
+		numPages: job.numPages,
+		isImage: Boolean(job.isImage),
+	});
 });
 
-// POST /create-payment-intent -> create PaymentIntent on kiosk with options
+// POST /create-payment-intent -> create PaymentIntent on kiosk with validated options
 app.post('/create-payment-intent', async (req, res) => {
-	const { printCode, copies = 1, isColor = false, paperSize = 'letter', isDuplex = false } = req.body || {};
-	if (!printCode) return res.status(400).json({ error: 'Missing printCode' });
+	const rawCode = String(req.body?.printCode || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Invalid 6-digit printCode.' });
+	}
+
+	const rawCopies = req.body?.copies ?? 1;
+	const copies = Number(rawCopies);
+	if (!Number.isInteger(copies) || copies < 1 || copies > MAX_COPIES) {
+		return res.status(400).json({ error: `Copies must be a whole number between 1 and ${MAX_COPIES}.` });
+	}
+
+	const paperSize = String(req.body?.paperSize || 'letter').toLowerCase();
+	if (!ALLOWED_PAPER_SIZES.has(paperSize)) {
+		return res.status(400).json({ error: 'Paper size must be either "letter" or "legal".' });
+	}
+
+	const isColor = Boolean(req.body?.isColor);
+	const requestedDuplex = Boolean(req.body?.isDuplex);
 
 	const codes = readCodes();
-	const job = codes[printCode];
+	const job = codes[rawCode];
 	if (!job) return res.status(404).json({ error: 'Invalid Print Code.' });
 
-	// compute price
-	let pagePrice = isColor ? pricing.color : pricing.bw;
-	let pricePerCopy = job.numPages * pagePrice;
-	if (paperSize === 'legal') pricePerCopy *= pricing.legalMultiplier;
-	if (isDuplex) pricePerCopy *= pricing.duplexDiscount;
-	// Enforce Stripe minimum of 50 cents CAD
-	const calculatedAmount = Math.round(pricePerCopy * copies);
-	const finalAmountInCents = Math.max(calculatedAmount, 50);
+	const { finalAmountInCents, effectiveDuplex } = calculateAmountCents({
+		numPages: job.numPages,
+		copies,
+		isColor,
+		paperSize,
+		isDuplex: requestedDuplex,
+	});
 
 	if (MOCK_PAYMENTS) {
-		job.paymentIntentId = `pi_mock_${Date.now()}_${printCode}`;
+		job.paymentIntentId = `pi_mock_${Date.now()}_${rawCode}`;
 		job.printOptions = {
 			copies: String(copies),
 			isColor: String(isColor),
 			paperSize,
-			isDuplex: String(isDuplex),
+			isDuplex: String(effectiveDuplex),
 		};
 		writeCodes(codes);
 		return res.json({ clientSecret: 'mock_client_secret', finalAmount: finalAmountInCents, mock: true });
@@ -204,17 +344,26 @@ app.post('/create-payment-intent', async (req, res) => {
 		});
 	}
 
+	// Cancel any orphaned previous Stripe PaymentIntent if the user went back and edited options
+	if (job.paymentIntentId && !String(job.paymentIntentId).startsWith('pi_mock_')) {
+		try {
+			await stripe.paymentIntents.cancel(job.paymentIntentId);
+		} catch (cancelErr) {
+			console.warn('Could not cancel previous PaymentIntent:', cancelErr.message);
+		}
+	}
+
 	try {
 		const paymentIntent = await stripe.paymentIntents.create({
 			amount: finalAmountInCents,
 			currency: 'cad',
 			automatic_payment_methods: { enabled: true },
 			metadata: {
-				printCode,
+				printCode: rawCode,
 				copies: String(copies),
 				isColor: String(isColor),
 				paperSize,
-				isDuplex: String(isDuplex),
+				isDuplex: String(effectiveDuplex),
 			},
 		});
 
@@ -233,14 +382,14 @@ app.post('/create-payment-intent', async (req, res) => {
 
 // POST /print -> verify payment succeeded, print and cleanup
 app.post('/print', async (req, res) => {
-	const { printCode } = req.body || {};
-	if (!printCode) return res.status(400).json({ error: 'Missing printCode' });
+	const rawCode = String(req.body?.printCode || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) return res.status(400).json({ error: 'Invalid 6-digit printCode.' });
 
 	const codes = readCodes();
-	const job = codes[printCode];
+	const job = codes[rawCode];
 	if (!job || !job.paymentIntentId) return res.status(400).json({ error: 'Payment has not been initiated for this job.' });
 
-	const filePath = path.join(uploadsDir, job.filename);
+	const filePath = path.join(uploadsDir, path.basename(job.filename));
 	if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found.' });
 
 	try {
@@ -255,38 +404,31 @@ app.post('/print', async (req, res) => {
 			metadata = paymentIntent.metadata || {};
 		}
 
-		const { copies = '1', isColor = 'true', paperSize = 'letter', isDuplex = 'false' } = metadata;
+		const { copies = '1', isColor = 'false', paperSize = 'letter', isDuplex = 'false' } = metadata;
 
 		const printOptions = {
 			copies: parseInt(copies, 10) || 1,
 			paperSize: paperSize === 'legal' ? 'Legal' : 'Letter',
-			duplex: isDuplex === 'true' ? 'DuplexNoTumble' : undefined,
-			options: {
-				color: isColor === 'true' ? 'color' : 'monochrome',
-			},
+			duplex: isDuplex === 'true' && job.numPages > 1 ? 'DuplexNoTumble' : 'None',
+			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
 
-		// --- ARCHITECTURE V2 CHANGE: IP PRINTING SIMULATION ---
-		// Instead of local driver (pdf-to-printer), we stream to the cabinet printer IP.
-
+		// --- ARCHITECTURE V2: IP PRINTING SIMULATION ---
 		const PRINTER_IP = process.env.PRINTER_IP || '192.168.1.50';
-		const PRINTER_PORT = 9100; // Standard RAW printing port
+		const PRINTER_PORT = parseInt(process.env.PRINTER_PORT || '9100', 10) || 9100;
 
 		console.log(`[Architecture V2] Connecting to Printer at ${PRINTER_IP}:${PRINTER_PORT}...`);
-		console.log(`[Architecture V2] Streaming ${job.numPages} page(s) job: ${job.filename}`);
+		console.log(`[Architecture V2] Streaming ${job.numPages} page(s) job "${job.originalName || job.filename}" with options:`, printOptions);
 
-		// SIMULATION: In production, we would use 'net' module to open a socket.
-		// const client = new net.Socket();
-		// client.connect(PRINTER_PORT, PRINTER_IP, () => { client.write(fs.readFileSync(filePath)); });
-
-		await new Promise(resolve => setTimeout(resolve, 1500)); // Simulate network latency
-		console.log(`[Architecture V2] Print job sent successfully!`);
+		const simDelayMs = process.env.NODE_ENV === 'test' ? 10 : 1500;
+		await new Promise((resolve) => setTimeout(resolve, simDelayMs));
+		console.log('[Architecture V2] Print job sent successfully!');
 
 		try { fs.unlinkSync(filePath); } catch (e) { console.warn('Could not delete file:', e); }
-		delete codes[printCode];
+		delete codes[rawCode];
 		writeCodes(codes);
 
-		res.json({ success: true, message: "Sent to IP Printer" });
+		res.json({ success: true, message: 'Sent to IP Printer', printOptions });
 	} catch (err) {
 		console.error('Printing error:', err);
 		res.status(500).json({ error: 'Failed to send to printer.' });
@@ -305,8 +447,16 @@ function getLocalIP() {
 	return 'localhost';
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-	const localIP = getLocalIP();
-	console.log(`Server running at http://localhost:${PORT}`);
-	console.log(`Accessible on network at http://${localIP}:${PORT}`);
-});
+cleanupExpiredJobs();
+const cleanupTimer = setInterval(cleanupExpiredJobs, 15 * 60 * 1000);
+if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
+if (require.main === module) {
+	app.listen(PORT, '0.0.0.0', () => {
+		const localIP = getLocalIP();
+		console.log(`Server running at http://localhost:${PORT}`);
+		console.log(`Accessible on network at http://${localIP}:${PORT}`);
+	});
+}
+
+module.exports = { app, calculateAmountCents, sanitizeOriginalName, cleanupExpiredJobs };

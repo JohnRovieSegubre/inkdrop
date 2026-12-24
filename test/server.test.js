@@ -1,0 +1,165 @@
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { PDFDocument } = require('pdf-lib');
+const sharp = require('sharp');
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-test-'));
+process.env.NODE_ENV = 'test';
+process.env.MOCK_PAYMENTS = 'true';
+process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
+process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
+process.env.LOOKUP_RATE_LIMIT = '100';
+
+const { app, calculateAmountCents, sanitizeOriginalName } = require('../server');
+
+let server;
+let baseUrl;
+
+before(async () => {
+	await new Promise((resolve) => {
+		server = app.listen(0, '127.0.0.1', () => {
+			const addr = server.address();
+			baseUrl = `http://127.0.0.1:${addr.port}`;
+			resolve();
+		});
+	});
+});
+
+after(async () => {
+	await new Promise((resolve) => server.close(resolve));
+	fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe('InkDrop pricing & helpers', () => {
+	it('ignores duplex discount on 1-page documents and enforces $0.50 minimum', () => {
+		const res = calculateAmountCents({
+			numPages: 1,
+			copies: 1,
+			isColor: false,
+			paperSize: 'letter',
+			isDuplex: true,
+		});
+		assert.equal(res.effectiveDuplex, false);
+		assert.equal(res.finalAmountInCents, 50);
+	});
+
+	it('applies duplex discount on multi-page documents', () => {
+		const res = calculateAmountCents({
+			numPages: 2,
+			copies: 3,
+			isColor: true,
+			paperSize: 'legal',
+			isDuplex: true,
+		});
+		assert.equal(res.effectiveDuplex, true);
+		// 2 * 50 * 1.25 * 0.95 * 3 = 356.25 -> 356 cents
+		assert.equal(res.finalAmountInCents, 356);
+	});
+
+	it('sanitizes uploaded filenames safely', () => {
+		assert.equal(sanitizeOriginalName('../../evil\r\nname.pdf', 'fallback.pdf'), 'evilname.pdf');
+	});
+});
+
+describe('InkDrop HTTP endpoints', () => {
+	it('serves /config with mockPayments=true and maxUploadMb', async () => {
+		const r = await fetch(`${baseUrl}/config`);
+		assert.equal(r.status, 200);
+		const j = await r.json();
+		assert.equal(j.mockPayments, true);
+		assert.equal(j.maxUploadMb, 25);
+	});
+
+	it('handles PDF upload without priceQuote, validates copies, and completes mock pay + print', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = await doc.save();
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'resume-final.pdf');
+
+		const up = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(up.status, 200);
+		const upJson = await up.json();
+		assert.match(upJson.printCode, /^\d{6}$/);
+		assert.equal(upJson.numPages, 2);
+		assert.equal(upJson.originalName, 'resume-final.pdf');
+		assert.equal('priceQuote' in upJson, false);
+
+		// Lookup shows originalName
+		const details = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode }),
+		});
+		assert.equal(details.status, 200);
+		const dJson = await details.json();
+		assert.equal(dJson.originalName, 'resume-final.pdf');
+		assert.equal(dJson.numPages, 2);
+
+		// Invalid copies rejected
+		const badCopies = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode, copies: -3 }),
+		});
+		assert.equal(badCopies.status, 400);
+
+		// Valid mock payment
+		const pi = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				printCode: upJson.printCode,
+				copies: 3,
+				isColor: true,
+				paperSize: 'legal',
+				isDuplex: true,
+			}),
+		});
+		assert.equal(pi.status, 200);
+		const piJson = await pi.json();
+		assert.equal(piJson.mock, true);
+		assert.equal(piJson.finalAmount, 356);
+
+		// Print + secure delete
+		const pr = await fetch(`${baseUrl}/print`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode }),
+		});
+		assert.equal(pr.status, 200);
+		const prJson = await pr.json();
+		assert.equal(prJson.success, true);
+		assert.equal(prJson.printOptions.copies, 3);
+		assert.equal(prJson.printOptions.duplex, 'DuplexNoTumble');
+
+		// Job should be deleted after print
+		const afterPrint = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode }),
+		});
+		assert.equal(afterPrint.status, 404);
+	});
+
+	it('accepts PNG image upload and converts it to a 1-page PDF', async () => {
+		const pngBuf = await sharp({
+			create: { width: 100, height: 100, channels: 3, background: { r: 255, g: 107, b: 0 } },
+		}).png().toBuffer();
+
+		const form = new FormData();
+		form.append('file', new Blob([pngBuf], { type: 'image/png' }), 'photo.png');
+
+		const up = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(up.status, 200);
+		const upJson = await up.json();
+		assert.equal(upJson.numPages, 1);
+		assert.equal(upJson.isImage, true);
+		assert.equal(upJson.originalName, 'photo.png');
+	});
+});

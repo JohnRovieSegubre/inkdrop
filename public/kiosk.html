@@ -24,7 +24,7 @@
   <script src="https://js.stripe.com/v3/"></script>
 </head>
 
-<body class="bg-brand-dark flex items-center justify-center h-screen font-sans">
+<body class="bg-brand-dark flex items-center justify-center min-h-screen p-4 font-sans">
   <div class="w-full max-w-md p-8 space-y-6 bg-white rounded-lg shadow-2xl border-t-8 border-brand-orange">
     <div id="code-container">
       <div class="text-center mb-6">
@@ -33,6 +33,7 @@
       </div>
       <p class="text-center text-gray-800 font-medium">Enter your 6-digit code to start.</p>
       <input id="code-input"
+        inputmode="numeric"
         class="w-full mt-6 p-4 text-center text-4xl font-mono tracking-widest border-2 border-gray-300 rounded focus:border-brand-orange focus:ring-brand-orange focus:outline-none placeholder-gray-300"
         maxlength="6" placeholder="000000" />
       <button id="fetch-job-button"
@@ -41,51 +42,69 @@
     </div>
 
     <div id="options-container" style="display:none;">
-      <h2 class="text-xl font-bold">Customize Your Print</h2>
-      <p>File: <span id="filename-display"></span></p>
-      <p>Pages: <span id="pages-display"></span></p>
+      <div class="flex items-center justify-between">
+        <h2 class="text-xl font-bold">Customize Your Print</h2>
+        <button id="cancel-job-button" type="button" class="text-sm text-gray-500 hover:text-gray-800 underline">Change Code</button>
+      </div>
+      <p class="mt-2 text-sm text-gray-700 break-words">File: <span id="filename-display" class="font-semibold"></span></p>
+      <p class="text-sm text-gray-700">Pages: <span id="pages-display" class="font-semibold"></span></p>
 
-      <label class="block mt-3">Copies</label>
+      <label class="block mt-3 text-sm font-medium">Copies</label>
       <div class="flex items-center mt-1">
-        <button id="copies-decrement" class="px-3 py-1 bg-gray-200 rounded">-</button>
-        <input id="copies-input" value="1" readonly class="w-20 text-center mx-2 p-2 border" />
-        <button id="copies-increment" class="px-3 py-1 bg-gray-200 rounded">+</button>
+        <button id="copies-decrement" type="button" class="px-3 py-1 bg-gray-200 rounded font-bold">-</button>
+        <input id="copies-input" value="1" readonly class="w-20 text-center mx-2 p-2 border rounded" />
+        <button id="copies-increment" type="button" class="px-3 py-1 bg-gray-200 rounded font-bold">+</button>
       </div>
 
-      <label class="block mt-3">Color</label>
-      <select id="color-select" class="w-full p-2 border mt-1">
+      <label class="block mt-3 text-sm font-medium">Color</label>
+      <select id="color-select" class="w-full p-2 border rounded mt-1">
         <option value="bw">Black &amp; White</option>
         <option value="color">Color</option>
       </select>
 
-      <label class="block mt-3">Paper Size</label>
-      <select id="paper-select" class="w-full p-2 border mt-1">
+      <label class="block mt-3 text-sm font-medium">Paper Size</label>
+      <select id="paper-select" class="w-full p-2 border rounded mt-1">
         <option value="letter">Letter (8.5x11)</option>
         <option value="legal">Legal (8.5x14)</option>
       </select>
 
       <div class="mt-3">
-        <label><input id="duplex-toggle" type="checkbox" /> Double-sided (Duplex)</label>
+        <label class="inline-flex items-center gap-2 text-sm">
+          <input id="duplex-toggle" type="checkbox" />
+          <span>Double-sided (Duplex)</span>
+        </label>
+        <p id="duplex-hint" class="text-xs text-gray-400 mt-0.5" style="display:none;">Requires 2 or more pages.</p>
       </div>
 
       <div class="mt-4 text-center">
-        <div>Total: <span id="total-price-display" class="text-2xl font-bold">$0.00</span></div>
+        <div>Total: <span id="total-price-display" class="text-2xl font-bold">$0.50</span></div>
+        <p class="text-xs text-gray-400">Minimum charge $0.50 CAD</p>
       </div>
 
-      <button id="proceed-to-payment-button" class="mt-4 w-full px-4 py-2 bg-green-600 text-white rounded">Proceed to
+      <button id="proceed-to-payment-button" type="button" class="mt-4 w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded">Proceed to
         Payment</button>
     </div>
 
     <div id="payment-container" style="display:none;">
-      <h2 class="text-xl font-bold">Complete Payment</h2>
-      <div>Final Amount: <span id="final-amount-display" class="font-bold"></span></div>
+      <div class="flex items-center justify-between">
+        <h2 class="text-xl font-bold">Complete Payment</h2>
+        <button id="back-to-options-button" type="button" class="text-sm text-gray-500 hover:text-gray-800 underline">&larr; Back</button>
+      </div>
+      <div class="mt-2">Final Amount: <span id="final-amount-display" class="font-bold"></span></div>
       <form id="payment-form">
-        <div id="payment-element" class="mt-3 p-3 border"></div>
-        <button id="pay-button" class="mt-4 w-full px-4 py-2 bg-green-600 text-white rounded">Pay and Print</button>
+        <div id="payment-element" class="mt-3 p-3 border rounded"></div>
+        <button id="pay-button" type="submit" class="mt-4 w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded disabled:opacity-50">Pay and Print</button>
       </form>
     </div>
 
-    <div id="message-area" class="mt-4 text-center"></div>
+    <div id="done-container" style="display:none;" class="text-center space-y-4">
+      <h2 class="text-2xl font-bold text-green-600">Printed Successfully!</h2>
+      <p class="text-sm text-gray-600">Your document has been sent to the printer and securely deleted.</p>
+      <button id="new-job-button" type="button" class="w-full px-4 py-3 bg-brand-orange hover:bg-orange-600 text-white font-bold rounded">Start New Print Job</button>
+      <p id="reset-countdown" class="text-xs text-gray-400"></p>
+    </div>
+
+    <div id="message-area" class="mt-4 text-center text-sm"></div>
   </div>
 
   <script>
@@ -94,10 +113,14 @@
     let pricing = {};
     let currentJob = {};
     let printCode = '';
+    let resetTimer = null;
 
     const ui = {
       codeInput: document.getElementById('code-input'),
       fetchJobButton: document.getElementById('fetch-job-button'),
+      cancelJobButton: document.getElementById('cancel-job-button'),
+      backToOptionsButton: document.getElementById('back-to-options-button'),
+      newJobButton: document.getElementById('new-job-button'),
       filenameDisplay: document.getElementById('filename-display'),
       pagesDisplay: document.getElementById('pages-display'),
       copiesInput: document.getElementById('copies-input'),
@@ -106,14 +129,45 @@
       colorSelect: document.getElementById('color-select'),
       paperSelect: document.getElementById('paper-select'),
       duplexToggle: document.getElementById('duplex-toggle'),
+      duplexHint: document.getElementById('duplex-hint'),
       totalPrice: document.getElementById('total-price-display'),
       proceedBtn: document.getElementById('proceed-to-payment-button'),
+      paymentForm: document.getElementById('payment-form'),
+      paymentElement: document.getElementById('payment-element'),
+      payButton: document.getElementById('pay-button'),
       paymentContainer: document.getElementById('payment-container'),
       optionsContainer: document.getElementById('options-container'),
       codeContainer: document.getElementById('code-container'),
+      doneContainer: document.getElementById('done-container'),
+      resetCountdown: document.getElementById('reset-countdown'),
       finalAmountDisplay: document.getElementById('final-amount-display'),
       messageArea: document.getElementById('message-area'),
     };
+
+    function resetKiosk() {
+      if (resetTimer) {
+        clearInterval(resetTimer);
+        resetTimer = null;
+      }
+      currentJob = {};
+      printCode = '';
+      elements = null;
+      ui.codeInput.value = '';
+      ui.copiesInput.value = '1';
+      ui.colorSelect.value = 'bw';
+      ui.paperSelect.value = 'letter';
+      ui.duplexToggle.checked = false;
+      ui.duplexToggle.disabled = false;
+      ui.duplexHint.style.display = 'none';
+      ui.paymentElement.innerHTML = '';
+      ui.payButton.disabled = false;
+      ui.optionsContainer.style.display = 'none';
+      ui.paymentContainer.style.display = 'none';
+      ui.doneContainer.style.display = 'none';
+      ui.codeContainer.style.display = 'block';
+      showMessage('', 'clear');
+      ui.codeInput.focus();
+    }
 
     async function loadConfig() {
       const r = await fetch('/config');
@@ -129,21 +183,37 @@
 
     function attachListeners() {
       ui.fetchJobButton.addEventListener('click', handleFetchJob);
-      ui.copiesDec.addEventListener('click', () => { if (parseInt(ui.copiesInput.value) > 1) { ui.copiesInput.value = parseInt(ui.copiesInput.value) - 1; updateTotal(); } });
-      ui.copiesInc.addEventListener('click', () => { ui.copiesInput.value = parseInt(ui.copiesInput.value) + 1; updateTotal(); });
+      ui.codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleFetchJob(); });
+      ui.cancelJobButton.addEventListener('click', resetKiosk);
+      ui.newJobButton.addEventListener('click', resetKiosk);
+      ui.backToOptionsButton.addEventListener('click', () => {
+        ui.paymentContainer.style.display = 'none';
+        ui.paymentElement.innerHTML = '';
+        ui.payButton.disabled = false;
+        ui.optionsContainer.style.display = 'block';
+        showMessage('', 'clear');
+      });
+      ui.copiesDec.addEventListener('click', () => {
+        const val = parseInt(ui.copiesInput.value, 10);
+        if (val > 1) { ui.copiesInput.value = val - 1; updateTotal(); }
+      });
+      ui.copiesInc.addEventListener('click', () => {
+        const val = parseInt(ui.copiesInput.value, 10);
+        if (val < 99) { ui.copiesInput.value = val + 1; updateTotal(); }
+      });
       ui.colorSelect.addEventListener('change', updateTotal);
       ui.paperSelect.addEventListener('change', updateTotal);
       ui.duplexToggle.addEventListener('change', updateTotal);
       ui.proceedBtn.addEventListener('click', handleProceedPayment);
-      document.getElementById('pay-button').addEventListener('click', handlePayAndPrint);
+      ui.paymentForm.addEventListener('submit', handlePayAndPrint);
     }
 
     function updateTotal() {
-      const copies = parseInt(ui.copiesInput.value, 10);
+      const copies = parseInt(ui.copiesInput.value, 10) || 1;
       const isColor = ui.colorSelect.value === 'color';
       const paper = ui.paperSelect.value;
-      const isDuplex = ui.duplexToggle.checked;
-      let pagePrice = isColor ? pricing.color : pricing.bw;
+      const isDuplex = ui.duplexToggle.checked && currentJob.numPages > 1;
+      const pagePrice = isColor ? pricing.color : pricing.bw;
       let pricePerCopy = currentJob.numPages * pagePrice;
       if (paper === 'legal') pricePerCopy *= pricing.legalMultiplier;
       if (isDuplex) pricePerCopy *= pricing.duplexDiscount;
@@ -153,14 +223,28 @@
 
     async function handleFetchJob() {
       printCode = ui.codeInput.value.trim();
-      if (printCode.length !== 6) return showMessage('Enter valid 6-digit code', 'error');
+      if (!/^\d{6}$/.test(printCode)) return showMessage('Enter a valid 6-digit code', 'error');
       showMessage('Fetching job...', 'info');
-      const resp = await fetch('/get-job-details', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printCode }) });
-      const j = await resp.json();
+      const resp = await fetch('/get-job-details', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printCode }),
+      });
+      const j = await resp.json().catch(() => ({}));
       if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
       currentJob = j;
-      ui.filenameDisplay.textContent = j.filename;
+      ui.filenameDisplay.textContent = j.originalName || j.filename;
       ui.pagesDisplay.textContent = j.numPages;
+
+      if (j.numPages <= 1) {
+        ui.duplexToggle.checked = false;
+        ui.duplexToggle.disabled = true;
+        ui.duplexHint.style.display = 'block';
+      } else {
+        ui.duplexToggle.disabled = false;
+        ui.duplexHint.style.display = 'none';
+      }
+
       ui.codeContainer.style.display = 'none';
       ui.optionsContainer.style.display = 'block';
       updateTotal();
@@ -174,14 +258,19 @@
         copies: parseInt(ui.copiesInput.value, 10),
         isColor: ui.colorSelect.value === 'color',
         paperSize: ui.paperSelect.value,
-        isDuplex: ui.duplexToggle.checked,
+        isDuplex: ui.duplexToggle.checked && currentJob.numPages > 1,
       };
-      const resp = await fetch('/create-payment-intent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options) });
-      const j = await resp.json();
+      const resp = await fetch('/create-payment-intent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options),
+      });
+      const j = await resp.json().catch(() => ({}));
       if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
 
+      ui.paymentElement.innerHTML = '';
       if (j.mock || mockPayments) {
-        document.getElementById('payment-element').innerHTML =
+        ui.paymentElement.innerHTML =
           '<p class="text-sm text-amber-700 bg-amber-50 p-3 rounded">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
       } else {
         elements = stripe.elements({ clientSecret: j.clientSecret });
@@ -205,11 +294,28 @@
         }
         showMessage('Payment succeeded. Sending to printer...', 'info');
 
-        const pr = await fetch('/print', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printCode }) });
-        const jr = await pr.json();
+        const pr = await fetch('/print', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ printCode }),
+        });
+        const jr = await pr.json().catch(() => ({}));
         if (!pr.ok) throw new Error(jr.error || 'Print failed');
-        showMessage('Printed successfully. File deleted.', 'success');
-        ui.paymentContainer.innerHTML = '';
+
+        ui.paymentContainer.style.display = 'none';
+        ui.doneContainer.style.display = 'block';
+        showMessage('', 'clear');
+
+        let secs = 8;
+        ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+        resetTimer = setInterval(() => {
+          secs -= 1;
+          if (secs <= 0) {
+            resetKiosk();
+          } else {
+            ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+          }
+        }, 1000);
       } catch (err) {
         showMessage(err.message || 'Payment/print failed', 'error');
         setLoading(false);
@@ -218,11 +324,15 @@
 
     function showMessage(msg, type = 'info') {
       ui.messageArea.textContent = msg;
-      ui.messageArea.className = type === 'error' ? 'text-red-600' : type === 'success' ? 'text-green-600' : 'text-gray-600';
+      ui.messageArea.className = type === 'error'
+        ? 'mt-4 text-center text-sm text-red-600'
+        : type === 'success'
+        ? 'mt-4 text-center text-sm text-green-600'
+        : 'mt-4 text-center text-sm text-gray-600';
     }
 
     function setLoading(loading) {
-      document.getElementById('pay-button').disabled = loading;
+      ui.payButton.disabled = loading;
     }
 
     loadConfig();
