@@ -47,9 +47,9 @@
     <!-- This container will be shown after a successful upload -->
     <div id="result-container" style="display: none;" class="w-full max-w-lg p-8 text-center bg-white rounded-lg shadow-md">
         <h2 class="text-2xl font-bold text-green-600">Upload Successful!</h2>
-        <p class="mt-4 text-gray-600">Take this code to the kiosk to print your document:</p>
+        <p class="mt-4 text-gray-600">Take this code to the kiosk to customize and print your document:</p>
         <div id="print-code" class="my-4 text-5xl font-bold text-gray-800 tracking-widest bg-gray-100 p-4 rounded-lg"></div>
-        <p class="text-gray-600">Total Price: <span id="price" class="font-bold"></span></p>
+        <p class="text-sm text-gray-500">Pages detected: <span id="pages-count" class="font-semibold text-gray-700"></span> &middot; You'll choose copies, color, and paper size at the kiosk.</p>
     </div>
 
     <script>
@@ -60,7 +60,7 @@
         const uploadContainer = document.getElementById('upload-container');
         const resultContainer = document.getElementById('result-container');
         const printCodeDisplay = document.getElementById('print-code');
-        const priceDisplay = document.getElementById('price');
+        const pagesCountDisplay = document.getElementById('pages-count');
 
         // Handle the file upload form submission
         uploadForm.addEventListener('submit', async (event) => {
@@ -98,7 +98,7 @@
 
                 // Display the results
                 printCodeDisplay.textContent = result.printCode;
-                priceDisplay.textContent = `$${(result.price / 100).toFixed(2)}`;
+                pagesCountDisplay.textContent = result.numPages ?? '—';
                 
                 // Hide the upload form and show the result
                 uploadContainer.style.display = 'none';

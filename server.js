@@ -20,8 +20,15 @@ const express = require('express');
 const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp'); // ADD THIS LINE
-if (!process.env.STRIPE_SECRET_KEY) {
-	console.warn('Warning: STRIPE_SECRET_KEY is not set in .env — payment endpoints will fail until configured.');
+const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
+function hasRealStripeSecretKey() {
+	const k = (process.env.STRIPE_SECRET_KEY || '').trim();
+	return Boolean(k) && !k.includes('your_secret_key_here') && k !== 'missing_key';
+}
+if (MOCK_PAYMENTS) {
+	console.warn('Notice: MOCK_PAYMENTS=true — kiosk payments will run in local demo mode (no Stripe calls).');
+} else if (!hasRealStripeSecretKey()) {
+	console.warn('Warning: STRIPE_SECRET_KEY is missing or still a placeholder in .env — payment endpoints will fail until configured (or set MOCK_PAYMENTS=true for local testing).');
 }
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || 'missing_key');
 
@@ -100,6 +107,7 @@ async function convertImageToPdf(imageBuffer) {
 app.get('/config', (req, res) => {
 	res.json({
 		publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || null,
+		mockPayments: MOCK_PAYMENTS,
 		pricing: {
 			bw: pricing.bw,
 			color: pricing.color,
@@ -143,8 +151,7 @@ app.post('/upload', upload.single('file'), async (req, res) => {
 		codes[printCode] = { filename: uniqueFilename, numPages, isImage };
 		writeCodes(codes);
 
-		const basePrice = isImage ? pricing.color : pricing.bw;
-		res.json({ printCode, numPages, priceQuote: numPages * basePrice, isImage });
+		res.json({ printCode, numPages, isImage });
 	} catch (err) {
 		console.error('Error processing upload:', err);
 		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
@@ -179,6 +186,24 @@ app.post('/create-payment-intent', async (req, res) => {
 	const calculatedAmount = Math.round(pricePerCopy * copies);
 	const finalAmountInCents = Math.max(calculatedAmount, 50);
 
+	if (MOCK_PAYMENTS) {
+		job.paymentIntentId = `pi_mock_${Date.now()}_${printCode}`;
+		job.printOptions = {
+			copies: String(copies),
+			isColor: String(isColor),
+			paperSize,
+			isDuplex: String(isDuplex),
+		};
+		writeCodes(codes);
+		return res.json({ clientSecret: 'mock_client_secret', finalAmount: finalAmountInCents, mock: true });
+	}
+
+	if (!hasRealStripeSecretKey()) {
+		return res.status(500).json({
+			error: 'Stripe test keys are not configured in .env. Add real sk_test_/pk_test_ keys or set MOCK_PAYMENTS=true for local testing.',
+		});
+	}
+
 	try {
 		const paymentIntent = await stripe.paymentIntents.create({
 			amount: finalAmountInCents,
@@ -196,10 +221,13 @@ app.post('/create-payment-intent', async (req, res) => {
 		job.paymentIntentId = paymentIntent.id;
 		writeCodes(codes);
 
-		res.json({ clientSecret: paymentIntent.client_secret, finalAmount: finalAmountInCents });
+		res.json({ clientSecret: paymentIntent.client_secret, finalAmount: finalAmountInCents, mock: false });
 	} catch (err) {
 		console.error('Error creating PaymentIntent:', err);
-		res.status(500).json({ error: 'Could not create payment intent.' });
+		const detail = err?.type === 'StripeAuthenticationError'
+			? 'Invalid Stripe API key in .env. Check STRIPE_SECRET_KEY or set MOCK_PAYMENTS=true for local testing.'
+			: 'Could not create payment intent.';
+		res.status(500).json({ error: detail });
 	}
 });
 
@@ -216,12 +244,18 @@ app.post('/print', async (req, res) => {
 	if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found.' });
 
 	try {
-		const paymentIntent = await stripe.paymentIntents.retrieve(job.paymentIntentId);
-		if (paymentIntent.status !== 'succeeded') {
-			return res.status(400).json({ error: 'Payment not successful.' });
+		let metadata = {};
+		if (MOCK_PAYMENTS && String(job.paymentIntentId).startsWith('pi_mock_')) {
+			metadata = job.printOptions || {};
+		} else {
+			const paymentIntent = await stripe.paymentIntents.retrieve(job.paymentIntentId);
+			if (paymentIntent.status !== 'succeeded') {
+				return res.status(400).json({ error: 'Payment not successful.' });
+			}
+			metadata = paymentIntent.metadata || {};
 		}
 
-		const { copies = '1', isColor = 'true', paperSize = 'letter', isDuplex = 'false' } = paymentIntent.metadata || {};
+		const { copies = '1', isColor = 'true', paperSize = 'letter', isDuplex = 'false' } = metadata;
 
 		const printOptions = {
 			copies: parseInt(copies, 10) || 1,

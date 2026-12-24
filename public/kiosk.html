@@ -90,6 +90,7 @@
 
   <script>
     let stripe, elements;
+    let mockPayments = false;
     let pricing = {};
     let currentJob = {};
     let printCode = '';
@@ -117,8 +118,11 @@
     async function loadConfig() {
       const r = await fetch('/config');
       const j = await r.json();
-      if (!j.publishableKey) return showMessage('Server configuration missing publishable key', 'error');
-      stripe = Stripe(j.publishableKey);
+      mockPayments = Boolean(j.mockPayments);
+      if (!mockPayments) {
+        if (!j.publishableKey) return showMessage('Server configuration missing publishable key', 'error');
+        stripe = Stripe(j.publishableKey);
+      }
       pricing = j.pricing;
       attachListeners();
     }
@@ -143,7 +147,7 @@
       let pricePerCopy = currentJob.numPages * pagePrice;
       if (paper === 'legal') pricePerCopy *= pricing.legalMultiplier;
       if (isDuplex) pricePerCopy *= pricing.duplexDiscount;
-      const total = Math.round(pricePerCopy * copies);
+      const total = Math.max(Math.round(pricePerCopy * copies), 50);
       ui.totalPrice.textContent = `$${(total / 100).toFixed(2)}`;
     }
 
@@ -176,9 +180,14 @@
       const j = await resp.json();
       if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
 
-      elements = stripe.elements({ clientSecret: j.clientSecret });
-      const paymentEl = elements.create('payment');
-      paymentEl.mount('#payment-element');
+      if (j.mock || mockPayments) {
+        document.getElementById('payment-element').innerHTML =
+          '<p class="text-sm text-amber-700 bg-amber-50 p-3 rounded">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
+      } else {
+        elements = stripe.elements({ clientSecret: j.clientSecret });
+        const paymentEl = elements.create('payment');
+        paymentEl.mount('#payment-element');
+      }
 
       ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
       ui.optionsContainer.style.display = 'none';
@@ -190,8 +199,10 @@
       e.preventDefault();
       setLoading(true);
       try {
-        const { error } = await stripe.confirmPayment({ elements, redirect: 'if_required' });
-        if (error) throw error;
+        if (!mockPayments) {
+          const { error } = await stripe.confirmPayment({ elements, redirect: 'if_required' });
+          if (error) throw error;
+        }
         showMessage('Payment succeeded. Sending to printer...', 'info');
 
         const pr = await fetch('/print', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printCode }) });
