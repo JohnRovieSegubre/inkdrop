@@ -31,7 +31,7 @@
 
         <form id="upload-form" class="space-y-6">
             <div>
-                <label for="file-input" class="block mb-2 text-sm font-medium text-gray-700">Choose a PDF or image (JPG, PNG, WebP)</label>
+                <label for="file-input" class="block mb-2 text-sm font-medium text-gray-700">Choose a PDF or image (JPG, PNG, WebP, GIF, BMP) <span id="max-size-hint" class="text-gray-400 font-normal"></span></label>
                 <input
                     type="file"
                     id="file-input"
@@ -81,6 +81,18 @@
         const pagesCountDisplay = document.getElementById('pages-count');
         const uploadedFilenameDisplay = document.getElementById('uploaded-filename');
         const uploadAnotherButton = document.getElementById('upload-another-button');
+        const maxSizeHint = document.getElementById('max-size-hint');
+        let maxUploadMb = 25;
+
+        fetch('/config')
+            .then((r) => r.ok ? r.json() : null)
+            .then((cfg) => {
+                if (cfg && Number.isFinite(cfg.maxUploadMb) && cfg.maxUploadMb > 0) {
+                    maxUploadMb = cfg.maxUploadMb;
+                    maxSizeHint.textContent = `(max ${maxUploadMb} MB)`;
+                }
+            })
+            .catch(() => {});
 
         uploadAnotherButton.addEventListener('click', () => {
             uploadForm.reset();
@@ -97,6 +109,16 @@
             const file = fileInput.files[0];
             if (!file) {
                 messageArea.textContent = 'Please select a file.';
+                messageArea.className = 'text-center text-sm text-red-600';
+                return;
+            }
+            if (file.size === 0) {
+                messageArea.textContent = 'Selected file is empty.';
+                messageArea.className = 'text-center text-sm text-red-600';
+                return;
+            }
+            if (file.size > maxUploadMb * 1024 * 1024) {
+                messageArea.textContent = `File is too large. Maximum allowed size is ${maxUploadMb} MB.`;
                 messageArea.className = 'text-center text-sm text-red-600';
                 return;
             }

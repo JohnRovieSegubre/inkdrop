@@ -29,6 +29,21 @@ function hasRealStripeSecretKey() {
 	return Boolean(k) && !k.includes('your_secret_key_here') && k !== 'missing_key';
 }
 
+function hasRealStripePublishableKey() {
+	const k = (process.env.STRIPE_PUBLISHABLE_KEY || '').trim();
+	return Boolean(k) && !k.includes('your_publishable_key_here');
+}
+
+function parsePositiveInt(val, fallback) {
+	const n = parseInt(val, 10);
+	return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function parsePositiveFloat(val, fallback) {
+	const n = parseFloat(val);
+	return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 if (MOCK_PAYMENTS) {
 	console.warn('Notice: MOCK_PAYMENTS=true — kiosk payments will run in local demo mode (no Stripe calls).');
 } else if (!hasRealStripeSecretKey()) {
@@ -47,7 +62,13 @@ const MAX_COPIES = 99;
 const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
+app.use((err, req, res, next) => {
+	if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+		return res.status(400).json({ error: 'Invalid JSON request body.' });
+	}
+	return next(err);
+});
 
 // storage and files under this server folder
 const uploadsDir = process.env.INKDROP_UPLOADS_DIR
@@ -58,12 +79,12 @@ const PRINT_CODES_FILE = process.env.INKDROP_CODES_FILE
 	? path.resolve(process.env.INKDROP_CODES_FILE)
 	: path.join(__dirname, 'print_codes.json');
 
-// pricing from env
+// pricing from env (with safe NaN/invalid guards)
 const pricing = {
-	bw: parseInt(process.env.PRICE_PER_PAGE_BW || '25', 10),
-	color: parseInt(process.env.PRICE_PER_PAGE_COLOR || '50', 10),
-	legalMultiplier: parseFloat(process.env.PRICE_MULTIPLIER_LEGAL || '1.25'),
-	duplexDiscount: parseFloat(process.env.PRICE_DISCOUNT_DUPLEX || '0.95'),
+	bw: parsePositiveInt(process.env.PRICE_PER_PAGE_BW, 25),
+	color: parsePositiveInt(process.env.PRICE_PER_PAGE_COLOR, 50),
+	legalMultiplier: parsePositiveFloat(process.env.PRICE_MULTIPLIER_LEGAL, 1.25),
+	duplexDiscount: parsePositiveFloat(process.env.PRICE_DISCOUNT_DUPLEX, 0.95),
 };
 
 // multer memory storage with explicit file-size cap
@@ -144,6 +165,7 @@ function cleanupExpiredJobs() {
 	let changed = false;
 
 	for (const [code, job] of Object.entries(codes)) {
+		if (printingCodes.has(code)) continue;
 		const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
 		if (createdAt > 0 && now - createdAt > JOB_TTL_MS) {
 			if (job.filename) {
@@ -172,10 +194,12 @@ function isImageFile(mimetype) {
 // Helper: convert image buffer to single-page PDF buffer
 async function convertImageToPdf(imageBuffer) {
 	const MAX_IMAGE_PIXELS = 40_000_000;
-	const metadata = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
-	const pngBuffer = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS }).png().toBuffer();
-	const width = metadata.width || 612;
-	const height = metadata.height || 792;
+	const { data: pngBuffer, info } = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS })
+		.rotate()
+		.png()
+		.toBuffer({ resolveWithObject: true });
+	const width = info.width || 612;
+	const height = info.height || 792;
 
 	// Scale to fit on letter page with margins
 	const maxWidth = 580;
@@ -208,10 +232,15 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 }
 
 // --- routes ---
+// GET /health -> lightweight uptime check
+app.get('/health', (req, res) => {
+	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, uptimeSec: Math.round(process.uptime()) });
+});
+
 // GET /config -> publishable key + pricing for kiosk
 app.get('/config', (req, res) => {
 	res.json({
-		publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || null,
+		publishableKey: hasRealStripePublishableKey() ? process.env.STRIPE_PUBLISHABLE_KEY.trim() : null,
 		mockPayments: MOCK_PAYMENTS,
 		maxUploadMb: MAX_UPLOAD_MB,
 		pricing: {
@@ -234,14 +263,21 @@ app.post('/upload', (req, res, next) => {
 	});
 }, async (req, res) => {
 	if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+	if (!req.file.buffer || req.file.buffer.length === 0) {
+		return res.status(400).json({ error: 'Uploaded file is empty.' });
+	}
 
+	let writtenFilePath = null;
 	try {
 		let pdfBuffer;
 		let numPages;
 		let isImage = false;
-		const mimetype = req.file.mimetype || '';
+		const mimetype = String(req.file.mimetype || '').toLowerCase();
+		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
+		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
+		const looksLikeImage = isImageFile(mimetype) || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp'].includes(ext));
 
-		if (mimetype === 'application/pdf') {
+		if (looksLikePdf) {
 			pdfBuffer = req.file.buffer;
 			try {
 				const pdfDoc = await PDFDocument.load(pdfBuffer);
@@ -254,7 +290,10 @@ app.post('/upload', (req, res, next) => {
 				}
 				throw pdfErr;
 			}
-		} else if (isImageFile(mimetype)) {
+			if (!Number.isInteger(numPages) || numPages < 1) {
+				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
+			}
+		} else if (looksLikeImage) {
 			isImage = true;
 			pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
 			numPages = 1;
@@ -266,8 +305,8 @@ app.post('/upload', (req, res, next) => {
 		const printCode = generateUniquePrintCode(codes);
 		const uniqueFilename = `${Date.now()}-${printCode}.pdf`;
 		const originalName = sanitizeOriginalName(req.file.originalname, uniqueFilename);
-		const filePath = path.join(uploadsDir, uniqueFilename);
-		fs.writeFileSync(filePath, pdfBuffer);
+		writtenFilePath = path.join(uploadsDir, uniqueFilename);
+		fs.writeFileSync(writtenFilePath, pdfBuffer);
 
 		codes[printCode] = {
 			filename: uniqueFilename,
@@ -280,6 +319,9 @@ app.post('/upload', (req, res, next) => {
 
 		res.json({ printCode, numPages, originalName, isImage });
 	} catch (err) {
+		if (writtenFilePath) {
+			try { if (fs.existsSync(writtenFilePath)) fs.unlinkSync(writtenFilePath); } catch (_) {}
+		}
 		console.error('Error processing upload:', err);
 		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
 	}
@@ -364,9 +406,9 @@ app.post('/create-payment-intent', async (req, res) => {
 	if (job.paymentIntentId && !String(job.paymentIntentId).startsWith('pi_mock_')) {
 		try {
 			const existingPi = await stripe.paymentIntents.retrieve(job.paymentIntentId);
-			if (existingPi.status === 'succeeded') {
+			if (existingPi.status === 'succeeded' || existingPi.status === 'processing') {
 				return res.status(409).json({
-					error: 'Payment already succeeded for this print code. Proceed to print instead of paying again.',
+					error: 'Payment already succeeded or is processing for this print code. Proceed to print instead of paying again.',
 				});
 			}
 			if (existingPi.status !== 'canceled') {
@@ -394,6 +436,7 @@ app.post('/create-payment-intent', async (req, res) => {
 		// Re-read after await so concurrent uploads/updates are never overwritten
 		const latestCodes = readCodes();
 		if (!latestCodes[rawCode]) {
+			try { await stripe.paymentIntents.cancel(paymentIntent.id); } catch (_) {}
 			return res.status(404).json({ error: 'Print job expired or was removed.' });
 		}
 		latestCodes[rawCode].paymentIntentId = paymentIntent.id;

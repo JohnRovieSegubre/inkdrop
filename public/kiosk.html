@@ -108,9 +108,10 @@
   </div>
 
   <script>
-    let stripe, elements;
+    let stripe, elements, paymentElementInstance = null;
     let mockPayments = false;
-    let pricing = {};
+    let configReady = false;
+    let pricing = { bw: 25, color: 50, legalMultiplier: 1.25, duplexDiscount: 0.95 };
     let currentJob = {};
     let printCode = '';
     let resetTimer = null;
@@ -151,7 +152,7 @@
       }
       currentJob = {};
       printCode = '';
-      elements = null;
+      unmountPaymentElement();
       ui.codeInput.value = '';
       ui.copiesInput.value = '1';
       ui.colorSelect.value = 'bw';
@@ -161,6 +162,8 @@
       ui.duplexHint.style.display = 'none';
       ui.paymentElement.innerHTML = '';
       ui.payButton.disabled = false;
+      ui.proceedBtn.disabled = false;
+      ui.fetchJobButton.disabled = false;
       ui.optionsContainer.style.display = 'none';
       ui.paymentContainer.style.display = 'none';
       ui.doneContainer.style.display = 'none';
@@ -169,27 +172,52 @@
       ui.codeInput.focus();
     }
 
-    async function loadConfig() {
-      const r = await fetch('/config');
-      const j = await r.json();
-      mockPayments = Boolean(j.mockPayments);
-      if (!mockPayments) {
-        if (!j.publishableKey) return showMessage('Server configuration missing publishable key', 'error');
-        stripe = Stripe(j.publishableKey);
+    function unmountPaymentElement() {
+      if (paymentElementInstance && typeof paymentElementInstance.unmount === 'function') {
+        try { paymentElementInstance.unmount(); } catch (_) {}
       }
-      pricing = j.pricing;
+      paymentElementInstance = null;
+      elements = null;
+      ui.paymentElement.innerHTML = '';
+    }
+
+    async function loadConfig() {
       attachListeners();
+      try {
+        const r = await fetch('/config');
+        if (!r.ok) throw new Error('Could not load kiosk configuration.');
+        const j = await r.json();
+        mockPayments = Boolean(j.mockPayments);
+        if (j.pricing) pricing = j.pricing;
+        if (!mockPayments) {
+          if (!j.publishableKey) {
+            return showMessage('Server configuration missing valid Stripe publishable key.', 'error');
+          }
+          if (typeof Stripe !== 'function') {
+            return showMessage('Stripe payment library failed to load. Check internet connection.', 'error');
+          }
+          stripe = Stripe(j.publishableKey);
+        }
+        configReady = true;
+      } catch (err) {
+        showMessage(err.message || 'Could not reach server. Please refresh.', 'error');
+      }
     }
 
     function attachListeners() {
       ui.fetchJobButton.addEventListener('click', handleFetchJob);
+      ui.codeInput.addEventListener('input', () => {
+        const digitsOnly = ui.codeInput.value.replace(/\D+/g, '').slice(0, 6);
+        if (ui.codeInput.value !== digitsOnly) ui.codeInput.value = digitsOnly;
+      });
       ui.codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleFetchJob(); });
       ui.cancelJobButton.addEventListener('click', resetKiosk);
       ui.newJobButton.addEventListener('click', resetKiosk);
       ui.backToOptionsButton.addEventListener('click', () => {
         ui.paymentContainer.style.display = 'none';
-        ui.paymentElement.innerHTML = '';
+        unmountPaymentElement();
         ui.payButton.disabled = false;
+        ui.proceedBtn.disabled = false;
         ui.optionsContainer.style.display = 'block';
         showMessage('', 'clear');
       });
@@ -209,79 +237,98 @@
     }
 
     function updateTotal() {
+      const numPages = Number(currentJob.numPages) || 0;
       const copies = parseInt(ui.copiesInput.value, 10) || 1;
       const isColor = ui.colorSelect.value === 'color';
       const paper = ui.paperSelect.value;
-      const isDuplex = ui.duplexToggle.checked && currentJob.numPages > 1;
-      const pagePrice = isColor ? pricing.color : pricing.bw;
-      let pricePerCopy = currentJob.numPages * pagePrice;
-      if (paper === 'legal') pricePerCopy *= pricing.legalMultiplier;
-      if (isDuplex) pricePerCopy *= pricing.duplexDiscount;
+      const isDuplex = ui.duplexToggle.checked && numPages > 1;
+      const pagePrice = isColor ? (pricing.color ?? 50) : (pricing.bw ?? 25);
+      let pricePerCopy = numPages * pagePrice;
+      if (paper === 'legal') pricePerCopy *= (pricing.legalMultiplier ?? 1.25);
+      if (isDuplex) pricePerCopy *= (pricing.duplexDiscount ?? 0.95);
       const total = Math.max(Math.round(pricePerCopy * copies), 50);
       ui.totalPrice.textContent = `$${(total / 100).toFixed(2)}`;
     }
 
     async function handleFetchJob() {
-      printCode = ui.codeInput.value.trim();
+      printCode = ui.codeInput.value.replace(/\D+/g, '').trim();
       if (!/^\d{6}$/.test(printCode)) return showMessage('Enter a valid 6-digit code', 'error');
+      ui.fetchJobButton.disabled = true;
       showMessage('Fetching job...', 'info');
-      const resp = await fetch('/get-job-details', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ printCode }),
-      });
-      const j = await resp.json().catch(() => ({}));
-      if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
-      currentJob = j;
-      ui.filenameDisplay.textContent = j.originalName || j.filename;
-      ui.pagesDisplay.textContent = j.numPages;
+      try {
+        const resp = await fetch('/get-job-details', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ printCode }),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
+        currentJob = j;
+        ui.filenameDisplay.textContent = j.originalName || j.filename;
+        ui.pagesDisplay.textContent = j.numPages;
 
-      if (j.numPages <= 1) {
-        ui.duplexToggle.checked = false;
-        ui.duplexToggle.disabled = true;
-        ui.duplexHint.style.display = 'block';
-      } else {
-        ui.duplexToggle.disabled = false;
-        ui.duplexHint.style.display = 'none';
+        if (j.numPages <= 1) {
+          ui.duplexToggle.checked = false;
+          ui.duplexToggle.disabled = true;
+          ui.duplexHint.style.display = 'block';
+        } else {
+          ui.duplexToggle.disabled = false;
+          ui.duplexHint.style.display = 'none';
+        }
+
+        ui.codeContainer.style.display = 'none';
+        ui.optionsContainer.style.display = 'block';
+        updateTotal();
+        showMessage('', 'clear');
+      } catch (err) {
+        showMessage('Network error while looking up code. Please try again.', 'error');
+      } finally {
+        ui.fetchJobButton.disabled = false;
       }
-
-      ui.codeContainer.style.display = 'none';
-      ui.optionsContainer.style.display = 'block';
-      updateTotal();
-      showMessage('', 'clear');
     }
 
     async function handleProceedPayment() {
-      showMessage('Creating payment...', 'info');
-      const options = {
-        printCode,
-        copies: parseInt(ui.copiesInput.value, 10),
-        isColor: ui.colorSelect.value === 'color',
-        paperSize: ui.paperSelect.value,
-        isDuplex: ui.duplexToggle.checked && currentJob.numPages > 1,
-      };
-      const resp = await fetch('/create-payment-intent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(options),
-      });
-      const j = await resp.json().catch(() => ({}));
-      if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
-
-      ui.paymentElement.innerHTML = '';
-      if (j.mock || mockPayments) {
-        ui.paymentElement.innerHTML =
-          '<p class="text-sm text-amber-700 bg-amber-50 p-3 rounded">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
-      } else {
-        elements = stripe.elements({ clientSecret: j.clientSecret });
-        const paymentEl = elements.create('payment');
-        paymentEl.mount('#payment-element');
+      if (!configReady && !mockPayments) {
+        return showMessage('Payment system is not configured. Check server .env keys.', 'error');
       }
+      ui.proceedBtn.disabled = true;
+      showMessage('Creating payment...', 'info');
+      try {
+        const options = {
+          printCode,
+          copies: parseInt(ui.copiesInput.value, 10),
+          isColor: ui.colorSelect.value === 'color',
+          paperSize: ui.paperSelect.value,
+          isDuplex: ui.duplexToggle.checked && currentJob.numPages > 1,
+        };
+        const resp = await fetch('/create-payment-intent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(options),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
 
-      ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
-      ui.optionsContainer.style.display = 'none';
-      ui.paymentContainer.style.display = 'block';
-      showMessage('', 'clear');
+        unmountPaymentElement();
+        if (j.mock || mockPayments) {
+          mockPayments = Boolean(j.mock || mockPayments);
+          ui.paymentElement.innerHTML =
+            '<p class="text-sm text-amber-700 bg-amber-50 p-3 rounded">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
+        } else {
+          elements = stripe.elements({ clientSecret: j.clientSecret });
+          paymentElementInstance = elements.create('payment');
+          paymentElementInstance.mount('#payment-element');
+        }
+
+        ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
+        ui.optionsContainer.style.display = 'none';
+        ui.paymentContainer.style.display = 'block';
+        showMessage('', 'clear');
+      } catch (err) {
+        showMessage('Network error while creating payment. Please try again.', 'error');
+      } finally {
+        ui.proceedBtn.disabled = false;
+      }
     }
 
     async function handlePayAndPrint(e) {

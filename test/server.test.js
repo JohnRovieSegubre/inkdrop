@@ -209,4 +209,37 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(okJson.printOptions.color, 'monochrome');
 		assert.equal(okJson.printOptions.duplex, 'None');
 	});
+
+	it('serves /health and rejects malformed JSON cleanly', async () => {
+		const h = await fetch(`${baseUrl}/health`);
+		assert.equal(h.status, 200);
+		const hj = await h.json();
+		assert.equal(hj.ok, true);
+
+		const bad = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: '{not-valid-json',
+		});
+		assert.equal(bad.status, 400);
+		const bj = await bad.json();
+		assert.match(bj.error, /Invalid JSON/i);
+	});
+
+	it('rejects empty uploads and accepts octet-stream PDF by extension', async () => {
+		const emptyForm = new FormData();
+		emptyForm.append('file', new Blob([], { type: 'application/pdf' }), 'empty.pdf');
+		const emptyRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: emptyForm });
+		assert.equal(emptyRes.status, 400);
+
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		const bytes = await doc.save();
+		const octForm = new FormData();
+		octForm.append('file', new Blob([bytes], { type: 'application/octet-stream' }), 'scan.pdf');
+		const octRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: octForm });
+		assert.equal(octRes.status, 200);
+		const oj = await octRes.json();
+		assert.equal(oj.numPages, 1);
+	});
 });
