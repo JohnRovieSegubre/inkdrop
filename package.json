@@ -1,17 +1,18 @@
 {
   "name": "inkdrop",
   "version": "1.0.0",
-  "description": "InkDrop — Self-service printing kiosk (Architecture V2)",
+  "description": "InkDrop \u2014 Self-service printing kiosk (Architecture V2)",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/server.test.js"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
     "multer": "^2.0.2",
     "pdf-lib": "^1.17.1",
-    "sharp": "^0.33.5",
+    "sharp": "^0.34.5",
     "stripe": "^19.1.0"
   }
 }

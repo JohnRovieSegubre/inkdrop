@@ -5,98 +5,111 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>InkDrop Kiosk</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              orange: '#FF6B00',
-              dark: '#1A1A1A',
-              light: '#F3F4F6',
-            }
-          }
-        }
-      }
-    }
-  </script>
-  <script src="https://js.stripe.com/v3/"></script>
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 
-<body class="bg-brand-dark flex items-center justify-center h-screen font-sans">
-  <div class="w-full max-w-md p-8 space-y-6 bg-white rounded-lg shadow-2xl border-t-8 border-brand-orange">
-    <div id="code-container">
-      <div class="text-center mb-6">
-        <h1 class="text-4xl font-extrabold text-brand-dark tracking-tight">InkDrop</h1>
-        <p class="text-gray-500 text-sm tracking-wider uppercase">Self-Service Printing</p>
+<body class="theme-dark">
+  <div class="card card-kiosk stack-md">
+    <div id="code-container" class="stack-md">
+      <div class="text-center">
+        <h1 class="brand-title">InkDrop</h1>
+        <p class="brand-subtitle brand-subtitle-muted">Self-Service Printing</p>
       </div>
-      <p class="text-center text-gray-800 font-medium">Enter your 6-digit code to start.</p>
-      <input id="code-input"
-        class="w-full mt-6 p-4 text-center text-4xl font-mono tracking-widest border-2 border-gray-300 rounded focus:border-brand-orange focus:ring-brand-orange focus:outline-none placeholder-gray-300"
-        maxlength="6" placeholder="000000" />
-      <button id="fetch-job-button"
-        class="mt-6 w-full px-4 py-4 bg-brand-orange text-white text-xl font-bold rounded shadow-lg hover:bg-orange-600 transition-transform transform active:scale-95">Get
-        Print Job</button>
+      <p class="text-center font-semibold text-dark">Enter your 6-digit code to start.</p>
+      <input id="code-input" inputmode="numeric" class="code-input" maxlength="6" placeholder="000000" />
+      <button id="fetch-job-button" type="button" class="btn btn-primary btn-full btn-lg">Get Print Job</button>
     </div>
 
-    <div id="options-container" style="display:none;">
-      <h2 class="text-xl font-bold">Customize Your Print</h2>
-      <p>File: <span id="filename-display"></span></p>
-      <p>Pages: <span id="pages-display"></span></p>
+    <div id="options-container" class="stack-sm" hidden>
+      <div class="row-between">
+        <h2 class="section-title">Customize Your Print</h2>
+        <button id="cancel-job-button" type="button" class="btn-link">Change Code</button>
+      </div>
+      <p class="body-sm break-words">File: <span id="filename-display" class="font-semibold text-dark"></span></p>
+      <p class="body-sm">Pages: <span id="pages-display" class="font-semibold text-dark"></span></p>
 
-      <label class="block mt-3">Copies</label>
-      <div class="flex items-center mt-1">
-        <button id="copies-decrement" class="px-3 py-1 bg-gray-200 rounded">-</button>
-        <input id="copies-input" value="1" readonly class="w-20 text-center mx-2 p-2 border" />
-        <button id="copies-increment" class="px-3 py-1 bg-gray-200 rounded">+</button>
+      <div>
+        <label class="label">Copies</label>
+        <div class="row-center">
+          <button id="copies-decrement" type="button" class="btn btn-stepper">-</button>
+          <input id="copies-input" value="1" readonly class="copies-input" />
+          <button id="copies-increment" type="button" class="btn btn-stepper">+</button>
+        </div>
       </div>
 
-      <label class="block mt-3">Color</label>
-      <select id="color-select" class="w-full p-2 border mt-1">
-        <option value="bw">Black &amp; White</option>
-        <option value="color">Color</option>
-      </select>
-
-      <label class="block mt-3">Paper Size</label>
-      <select id="paper-select" class="w-full p-2 border mt-1">
-        <option value="letter">Letter (8.5x11)</option>
-        <option value="legal">Legal (8.5x14)</option>
-      </select>
-
-      <div class="mt-3">
-        <label><input id="duplex-toggle" type="checkbox" /> Double-sided (Duplex)</label>
+      <div>
+        <label for="color-select" class="label">Color</label>
+        <select id="color-select" class="select-input">
+          <option value="bw">Black &amp; White</option>
+          <option value="color">Color</option>
+        </select>
       </div>
 
-      <div class="mt-4 text-center">
-        <div>Total: <span id="total-price-display" class="text-2xl font-bold">$0.00</span></div>
+      <div>
+        <label for="paper-select" class="label">Paper Size</label>
+        <select id="paper-select" class="select-input">
+          <option value="letter">Letter (8.5x11)</option>
+          <option value="legal">Legal (8.5x14)</option>
+        </select>
       </div>
 
-      <button id="proceed-to-payment-button" class="mt-4 w-full px-4 py-2 bg-green-600 text-white rounded">Proceed to
-        Payment</button>
+      <div>
+        <label class="checkbox-row">
+          <input id="duplex-toggle" type="checkbox" />
+          <span>Double-sided (Duplex)</span>
+        </label>
+        <p id="duplex-hint" class="hint hint-muted" hidden>Requires 2 or more pages.</p>
+      </div>
+
+      <div class="text-center">
+        <div>Total: <span id="total-price-display" class="total-amount">$0.50</span></div>
+        <p class="hint hint-muted">Minimum charge $0.50 CAD</p>
+      </div>
+
+      <button id="proceed-to-payment-button" type="button" class="btn btn-green btn-full btn-lg">Proceed to Payment</button>
+      <button id="retry-print-options-button" type="button" class="btn btn-primary btn-full btn-lg" hidden>Retry Print (Already Paid)</button>
     </div>
 
-    <div id="payment-container" style="display:none;">
-      <h2 class="text-xl font-bold">Complete Payment</h2>
-      <div>Final Amount: <span id="final-amount-display" class="font-bold"></span></div>
-      <form id="payment-form">
-        <div id="payment-element" class="mt-3 p-3 border"></div>
-        <button id="pay-button" class="mt-4 w-full px-4 py-2 bg-green-600 text-white rounded">Pay and Print</button>
+    <div id="payment-container" class="stack-md" hidden>
+      <div class="row-between">
+        <h2 class="section-title">Complete Payment</h2>
+        <button id="back-to-options-button" type="button" class="btn-link">&larr; Back</button>
+      </div>
+      <div>Final Amount: <span id="final-amount-display" class="text-strong"></span></div>
+      <form id="payment-form" class="stack-md">
+        <div id="payment-element" class="payment-box"></div>
+        <button id="pay-button" type="submit" class="btn btn-green btn-full btn-lg">Pay and Print</button>
       </form>
     </div>
 
-    <div id="message-area" class="mt-4 text-center"></div>
+    <div id="done-container" class="text-center stack-md" hidden>
+      <h2 class="success-title">Printed Successfully!</h2>
+      <p class="body-sm">Your document has been sent to the printer and securely deleted.</p>
+      <button id="new-job-button" type="button" class="btn btn-primary btn-full btn-lg">Start New Print Job</button>
+      <p id="reset-countdown" class="hint hint-muted"></p>
+    </div>
+
+    <div id="message-area" class="message"></div>
   </div>
 
   <script>
-    let stripe, elements;
-    let pricing = {};
+    let stripe = null;
+    let elements = null;
+    let paymentElementInstance = null;
+    let mockPayments = false;
+    let configReady = false;
+    let paymentConfirmed = false;
+    let pricing = { bw: 25, color: 50, legalMultiplier: 1.25, duplexDiscount: 0.95 };
     let currentJob = {};
     let printCode = '';
+    let resetTimer = null;
 
     const ui = {
       codeInput: document.getElementById('code-input'),
       fetchJobButton: document.getElementById('fetch-job-button'),
+      cancelJobButton: document.getElementById('cancel-job-button'),
+      backToOptionsButton: document.getElementById('back-to-options-button'),
+      newJobButton: document.getElementById('new-job-button'),
       filenameDisplay: document.getElementById('filename-display'),
       pagesDisplay: document.getElementById('pages-display'),
       copiesInput: document.getElementById('copies-input'),
@@ -105,113 +118,325 @@
       colorSelect: document.getElementById('color-select'),
       paperSelect: document.getElementById('paper-select'),
       duplexToggle: document.getElementById('duplex-toggle'),
+      duplexHint: document.getElementById('duplex-hint'),
       totalPrice: document.getElementById('total-price-display'),
       proceedBtn: document.getElementById('proceed-to-payment-button'),
+      retryPrintOptionsBtn: document.getElementById('retry-print-options-button'),
+      paymentForm: document.getElementById('payment-form'),
+      paymentElement: document.getElementById('payment-element'),
+      payButton: document.getElementById('pay-button'),
       paymentContainer: document.getElementById('payment-container'),
       optionsContainer: document.getElementById('options-container'),
       codeContainer: document.getElementById('code-container'),
+      doneContainer: document.getElementById('done-container'),
+      resetCountdown: document.getElementById('reset-countdown'),
       finalAmountDisplay: document.getElementById('final-amount-display'),
       messageArea: document.getElementById('message-area'),
     };
 
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function loadStripeSdk(timeoutMs = 8000) {
+      if (typeof window.Stripe === 'function') return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://js.stripe.com/v3/';
+        script.async = true;
+        const timer = setTimeout(() => {
+          script.remove();
+          reject(new Error('Stripe payment library timed out. Check internet connection.'));
+        }, timeoutMs);
+        script.onload = () => {
+          clearTimeout(timer);
+          if (typeof window.Stripe === 'function') resolve();
+          else reject(new Error('Stripe payment library did not initialize.'));
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error('Stripe payment library failed to load. Check internet connection.'));
+        };
+        document.head.appendChild(script);
+      });
+    }
+
+    function unmountPaymentElement() {
+      if (paymentElementInstance && typeof paymentElementInstance.unmount === 'function') {
+        try { paymentElementInstance.unmount(); } catch (_) {}
+      }
+      paymentElementInstance = null;
+      elements = null;
+      ui.paymentElement.innerHTML = '';
+    }
+
+    function resetKiosk() {
+      if (resetTimer) {
+        clearInterval(resetTimer);
+        resetTimer = null;
+      }
+      currentJob = {};
+      printCode = '';
+      paymentConfirmed = false;
+      ui.payButton.textContent = 'Pay and Print';
+      ui.retryPrintOptionsBtn.hidden = true;
+      ui.retryPrintOptionsBtn.disabled = false;
+      unmountPaymentElement();
+      ui.codeInput.value = '';
+      ui.copiesInput.value = '1';
+      ui.colorSelect.value = 'bw';
+      ui.paperSelect.value = 'letter';
+      ui.duplexToggle.checked = false;
+      ui.duplexToggle.disabled = false;
+      ui.duplexHint.hidden = true;
+      ui.payButton.disabled = false;
+      ui.proceedBtn.disabled = false;
+      ui.fetchJobButton.disabled = false;
+      ui.optionsContainer.hidden = true;
+      ui.paymentContainer.hidden = true;
+      ui.doneContainer.hidden = true;
+      ui.codeContainer.hidden = false;
+      showMessage('', 'clear');
+      ui.codeInput.focus();
+    }
+
     async function loadConfig() {
-      const r = await fetch('/config');
-      const j = await r.json();
-      if (!j.publishableKey) return showMessage('Server configuration missing publishable key', 'error');
-      stripe = Stripe(j.publishableKey);
-      pricing = j.pricing;
       attachListeners();
+      try {
+        const r = await fetch('/config');
+        if (!r.ok) throw new Error('Could not load kiosk configuration.');
+        const j = await r.json();
+        mockPayments = Boolean(j.mockPayments);
+        if (j.pricing) pricing = j.pricing;
+        if (!mockPayments) {
+          if (!j.publishableKey) {
+            return showMessage('Server configuration missing valid Stripe publishable key.', 'error');
+          }
+          await loadStripeSdk();
+          stripe = window.Stripe(j.publishableKey);
+        }
+        configReady = true;
+      } catch (err) {
+        showMessage(err.message || 'Could not reach server. Please refresh.', 'error');
+      }
     }
 
     function attachListeners() {
       ui.fetchJobButton.addEventListener('click', handleFetchJob);
-      ui.copiesDec.addEventListener('click', () => { if (parseInt(ui.copiesInput.value) > 1) { ui.copiesInput.value = parseInt(ui.copiesInput.value) - 1; updateTotal(); } });
-      ui.copiesInc.addEventListener('click', () => { ui.copiesInput.value = parseInt(ui.copiesInput.value) + 1; updateTotal(); });
+      ui.codeInput.addEventListener('input', () => {
+        const digitsOnly = ui.codeInput.value.replace(/\D+/g, '').slice(0, 6);
+        if (ui.codeInput.value !== digitsOnly) ui.codeInput.value = digitsOnly;
+      });
+      ui.codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleFetchJob(); });
+      ui.cancelJobButton.addEventListener('click', resetKiosk);
+      ui.newJobButton.addEventListener('click', resetKiosk);
+      ui.backToOptionsButton.addEventListener('click', () => {
+        ui.paymentContainer.hidden = true;
+        unmountPaymentElement();
+        ui.payButton.disabled = false;
+        ui.proceedBtn.disabled = false;
+        ui.optionsContainer.hidden = false;
+        showMessage('', 'clear');
+      });
+      ui.copiesDec.addEventListener('click', () => {
+        const val = parseInt(ui.copiesInput.value, 10);
+        if (val > 1) { ui.copiesInput.value = val - 1; updateTotal(); }
+      });
+      ui.copiesInc.addEventListener('click', () => {
+        const val = parseInt(ui.copiesInput.value, 10);
+        if (val < 99) { ui.copiesInput.value = val + 1; updateTotal(); }
+      });
       ui.colorSelect.addEventListener('change', updateTotal);
       ui.paperSelect.addEventListener('change', updateTotal);
       ui.duplexToggle.addEventListener('change', updateTotal);
       ui.proceedBtn.addEventListener('click', handleProceedPayment);
-      document.getElementById('pay-button').addEventListener('click', handlePayAndPrint);
+      ui.retryPrintOptionsBtn.addEventListener('click', handleRetryPrintOnly);
+      ui.paymentForm.addEventListener('submit', handlePayAndPrint);
     }
 
     function updateTotal() {
-      const copies = parseInt(ui.copiesInput.value, 10);
+      const numPages = Number(currentJob.numPages) || 0;
+      const copies = parseInt(ui.copiesInput.value, 10) || 1;
       const isColor = ui.colorSelect.value === 'color';
       const paper = ui.paperSelect.value;
-      const isDuplex = ui.duplexToggle.checked;
-      let pagePrice = isColor ? pricing.color : pricing.bw;
-      let pricePerCopy = currentJob.numPages * pagePrice;
-      if (paper === 'legal') pricePerCopy *= pricing.legalMultiplier;
-      if (isDuplex) pricePerCopy *= pricing.duplexDiscount;
-      const total = Math.round(pricePerCopy * copies);
+      const isDuplex = ui.duplexToggle.checked && numPages > 1;
+      const pagePrice = isColor ? (pricing.color ?? 50) : (pricing.bw ?? 25);
+      let pricePerCopy = numPages * pagePrice;
+      if (paper === 'legal') pricePerCopy *= (pricing.legalMultiplier ?? 1.25);
+      if (isDuplex) pricePerCopy *= (pricing.duplexDiscount ?? 0.95);
+      const total = Math.max(Math.round(pricePerCopy * copies), 50);
       ui.totalPrice.textContent = `$${(total / 100).toFixed(2)}`;
     }
 
     async function handleFetchJob() {
-      printCode = ui.codeInput.value.trim();
-      if (printCode.length !== 6) return showMessage('Enter valid 6-digit code', 'error');
+      printCode = ui.codeInput.value.replace(/\D+/g, '').trim();
+      if (!/^\d{6}$/.test(printCode)) return showMessage('Enter a valid 6-digit code', 'error');
+      ui.fetchJobButton.disabled = true;
       showMessage('Fetching job...', 'info');
-      const resp = await fetch('/get-job-details', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printCode }) });
-      const j = await resp.json();
-      if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
-      currentJob = j;
-      ui.filenameDisplay.textContent = j.filename;
-      ui.pagesDisplay.textContent = j.numPages;
-      ui.codeContainer.style.display = 'none';
-      ui.optionsContainer.style.display = 'block';
-      updateTotal();
-      showMessage('', 'clear');
+      try {
+        const resp = await fetchWithTimeout('/get-job-details', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ printCode }),
+        }, 15000);
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
+        currentJob = j;
+        ui.filenameDisplay.textContent = j.originalName || j.filename;
+        ui.pagesDisplay.textContent = j.numPages;
+
+        if (j.numPages <= 1) {
+          ui.duplexToggle.checked = false;
+          ui.duplexToggle.disabled = true;
+          ui.duplexHint.hidden = false;
+        } else {
+          ui.duplexToggle.disabled = false;
+          ui.duplexHint.hidden = true;
+        }
+
+        ui.codeContainer.hidden = true;
+        ui.optionsContainer.hidden = false;
+        updateTotal();
+        showMessage('', 'clear');
+      } catch (err) {
+        showMessage('Network error while looking up code. Please try again.', 'error');
+      } finally {
+        ui.fetchJobButton.disabled = false;
+      }
     }
 
     async function handleProceedPayment() {
+      if (!configReady && !mockPayments) {
+        return showMessage('Payment system is not configured. Check server .env keys.', 'error');
+      }
+      ui.proceedBtn.disabled = true;
       showMessage('Creating payment...', 'info');
-      const options = {
-        printCode,
-        copies: parseInt(ui.copiesInput.value, 10),
-        isColor: ui.colorSelect.value === 'color',
-        paperSize: ui.paperSelect.value,
-        isDuplex: ui.duplexToggle.checked,
-      };
-      const resp = await fetch('/create-payment-intent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options) });
-      const j = await resp.json();
-      if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
+      try {
+        const options = {
+          printCode,
+          copies: parseInt(ui.copiesInput.value, 10),
+          isColor: ui.colorSelect.value === 'color',
+          paperSize: ui.paperSelect.value,
+          isDuplex: ui.duplexToggle.checked && currentJob.numPages > 1,
+        };
+        const resp = await fetchWithTimeout('/create-payment-intent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(options),
+        }, 15000);
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (resp.status === 409 && j.alreadyPaid) {
+            paymentConfirmed = true;
+            ui.retryPrintOptionsBtn.hidden = false;
+          }
+          return showMessage(j.error || 'Failed to create payment', 'error');
+        }
+        paymentConfirmed = false;
+        ui.payButton.textContent = 'Pay and Print';
+        ui.retryPrintOptionsBtn.hidden = true;
 
-      elements = stripe.elements({ clientSecret: j.clientSecret });
-      const paymentEl = elements.create('payment');
-      paymentEl.mount('#payment-element');
+        unmountPaymentElement();
+        if (j.mock || mockPayments) {
+          mockPayments = Boolean(j.mock || mockPayments);
+          ui.paymentElement.innerHTML =
+            '<p class="mock-banner">Demo / Mock Payment Mode active — click <strong>Pay and Print</strong> to simulate a successful payment.</p>';
+        } else {
+          elements = stripe.elements({ clientSecret: j.clientSecret });
+          paymentElementInstance = elements.create('payment');
+          paymentElementInstance.mount('#payment-element');
+        }
 
-      ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
-      ui.optionsContainer.style.display = 'none';
-      ui.paymentContainer.style.display = 'block';
+        ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
+        ui.optionsContainer.hidden = true;
+        ui.paymentContainer.hidden = false;
+        showMessage('', 'clear');
+      } catch (err) {
+        showMessage('Network error while creating payment. Please try again.', 'error');
+      } finally {
+        ui.proceedBtn.disabled = false;
+      }
+    }
+
+    async function executePrintAndFinish() {
+      showMessage('Payment confirmed. Sending to printer...', 'info');
+      const pr = await fetchWithTimeout('/print', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printCode }),
+      }, 45000);
+      const jr = await pr.json().catch(() => ({}));
+      if (!pr.ok) throw new Error(jr.error || 'Print failed');
+
+      ui.optionsContainer.hidden = true;
+      ui.paymentContainer.hidden = true;
+      ui.doneContainer.hidden = false;
       showMessage('', 'clear');
+
+      let secs = 8;
+      ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+      resetTimer = setInterval(() => {
+        secs -= 1;
+        if (secs <= 0) {
+          resetKiosk();
+        } else {
+          ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+        }
+      }, 1000);
+    }
+
+    async function handleRetryPrintOnly() {
+      ui.retryPrintOptionsBtn.disabled = true;
+      try {
+        await executePrintAndFinish();
+      } catch (err) {
+        const msg = err?.name === 'AbortError'
+          ? 'Printer request timed out. You were already charged — tap Retry Print again.'
+          : (err.message || 'Print failed. Tap Retry Print to try again.');
+        showMessage(msg, 'error');
+        ui.retryPrintOptionsBtn.disabled = false;
+      }
     }
 
     async function handlePayAndPrint(e) {
       e.preventDefault();
       setLoading(true);
       try {
-        const { error } = await stripe.confirmPayment({ elements, redirect: 'if_required' });
-        if (error) throw error;
-        showMessage('Payment succeeded. Sending to printer...', 'info');
-
-        const pr = await fetch('/print', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printCode }) });
-        const jr = await pr.json();
-        if (!pr.ok) throw new Error(jr.error || 'Print failed');
-        showMessage('Printed successfully. File deleted.', 'success');
-        ui.paymentContainer.innerHTML = '';
+        if (!mockPayments && !paymentConfirmed) {
+          const { error } = await stripe.confirmPayment({ elements, redirect: 'if_required' });
+          if (error) throw error;
+          paymentConfirmed = true;
+          ui.payButton.textContent = 'Retry Print';
+        }
+        await executePrintAndFinish();
       } catch (err) {
-        showMessage(err.message || 'Payment/print failed', 'error');
+        const msg = err?.name === 'AbortError'
+          ? 'Printer request timed out. Tap Retry Print to try again without being charged again.'
+          : (err.message || 'Payment/print failed');
+        showMessage(msg, 'error');
         setLoading(false);
       }
     }
 
     function showMessage(msg, type = 'info') {
       ui.messageArea.textContent = msg;
-      ui.messageArea.className = type === 'error' ? 'text-red-600' : type === 'success' ? 'text-green-600' : 'text-gray-600';
+      ui.messageArea.className = type === 'error'
+        ? 'message message-error'
+        : type === 'success'
+        ? 'message message-success'
+        : type === 'info'
+        ? 'message message-info'
+        : 'message';
     }
 
     function setLoading(loading) {
-      document.getElementById('pay-button').disabled = loading;
+      ui.payButton.disabled = loading;
     }
 
     loadConfig();
