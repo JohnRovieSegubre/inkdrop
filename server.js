@@ -62,7 +62,13 @@ const JOB_TTL_MS = JOB_TTL_MINUTES * 60 * 1000;
 const MAX_COPIES = 99;
 const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
 
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+	setHeaders: (res, filePath) => {
+		if (/\.(html|css)$/i.test(filePath)) {
+			res.setHeader('Cache-Control', 'no-cache');
+		}
+	},
+}));
 app.use(express.json({ limit: '100kb' }));
 app.use((err, req, res, next) => {
 	if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
@@ -115,13 +121,16 @@ function pruneLookupHits() {
 function isRateLimited(ip) {
 	const now = Date.now();
 	const recent = (lookupHits.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
-	if (recent.length >= RATE_MAX_HITS) {
-		lookupHits.set(ip, recent);
-		return true;
-	}
+	if (recent.length === 0) lookupHits.delete(ip);
+	else lookupHits.set(ip, recent);
+	return recent.length >= RATE_MAX_HITS;
+}
+
+function recordLookupFailure(ip) {
+	const now = Date.now();
+	const recent = (lookupHits.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
 	recent.push(now);
 	lookupHits.set(ip, recent);
-	return false;
 }
 
 // helper: sanitize uploaded display filename
@@ -348,12 +357,16 @@ app.post('/get-job-details', (req, res) => {
 
 	const rawCode = String(req.body?.printCode || '').trim();
 	if (!/^\d{6}$/.test(rawCode)) {
+		recordLookupFailure(clientIp);
 		return res.status(400).json({ error: 'Please enter a valid 6-digit print code.' });
 	}
 
 	const codes = readCodes();
 	const job = codes[rawCode];
-	if (!job) return res.status(404).json({ error: 'Invalid Print Code.' });
+	if (!job) {
+		recordLookupFailure(clientIp);
+		return res.status(404).json({ error: 'Invalid Print Code.' });
+	}
 
 	res.json({
 		filename: job.filename,
@@ -414,8 +427,8 @@ app.post('/create-payment-intent', async (req, res) => {
 		});
 	}
 
-	// Pre-flight cabinet printer check in IPP mode before charging customer
-	if (getPrinterConfig().mode === 'ipp') {
+	// Pre-flight cabinet printer check in real printer modes (ipp / pjl) before charging customer
+	if (getPrinterConfig().mode !== 'simulate') {
 		try {
 			const printerStatus = await checkPrinterReady();
 			if (!printerStatus.ready) {
@@ -437,7 +450,9 @@ app.post('/create-payment-intent', async (req, res) => {
 			const existingPi = await stripe.paymentIntents.retrieve(job.paymentIntentId);
 			if (existingPi.status === 'succeeded' || existingPi.status === 'processing') {
 				return res.status(409).json({
-					error: 'Payment already succeeded or is processing for this print code. Proceed to print instead of paying again.',
+					error: 'Payment already succeeded or is processing for this print code. Click Retry Print instead of paying again.',
+					alreadyPaid: existingPi.status === 'succeeded',
+					paymentStatus: existingPi.status,
 				});
 			}
 			if (existingPi.status !== 'canceled') {

@@ -67,6 +67,7 @@
       </div>
 
       <button id="proceed-to-payment-button" type="button" class="btn btn-green btn-full btn-lg">Proceed to Payment</button>
+      <button id="retry-print-options-button" type="button" class="btn btn-primary btn-full btn-lg" hidden>Retry Print (Already Paid)</button>
     </div>
 
     <div id="payment-container" class="stack-md" hidden>
@@ -97,6 +98,7 @@
     let paymentElementInstance = null;
     let mockPayments = false;
     let configReady = false;
+    let paymentConfirmed = false;
     let pricing = { bw: 25, color: 50, legalMultiplier: 1.25, duplexDiscount: 0.95 };
     let currentJob = {};
     let printCode = '';
@@ -119,6 +121,7 @@
       duplexHint: document.getElementById('duplex-hint'),
       totalPrice: document.getElementById('total-price-display'),
       proceedBtn: document.getElementById('proceed-to-payment-button'),
+      retryPrintOptionsBtn: document.getElementById('retry-print-options-button'),
       paymentForm: document.getElementById('payment-form'),
       paymentElement: document.getElementById('payment-element'),
       payButton: document.getElementById('pay-button'),
@@ -130,6 +133,16 @@
       finalAmountDisplay: document.getElementById('final-amount-display'),
       messageArea: document.getElementById('message-area'),
     };
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     function loadStripeSdk(timeoutMs = 8000) {
       if (typeof window.Stripe === 'function') return Promise.resolve();
@@ -170,6 +183,10 @@
       }
       currentJob = {};
       printCode = '';
+      paymentConfirmed = false;
+      ui.payButton.textContent = 'Pay and Print';
+      ui.retryPrintOptionsBtn.hidden = true;
+      ui.retryPrintOptionsBtn.disabled = false;
       unmountPaymentElement();
       ui.codeInput.value = '';
       ui.copiesInput.value = '1';
@@ -239,6 +256,7 @@
       ui.paperSelect.addEventListener('change', updateTotal);
       ui.duplexToggle.addEventListener('change', updateTotal);
       ui.proceedBtn.addEventListener('click', handleProceedPayment);
+      ui.retryPrintOptionsBtn.addEventListener('click', handleRetryPrintOnly);
       ui.paymentForm.addEventListener('submit', handlePayAndPrint);
     }
 
@@ -262,11 +280,11 @@
       ui.fetchJobButton.disabled = true;
       showMessage('Fetching job...', 'info');
       try {
-        const resp = await fetch('/get-job-details', {
+        const resp = await fetchWithTimeout('/get-job-details', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ printCode }),
-        });
+        }, 15000);
         const j = await resp.json().catch(() => ({}));
         if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
         currentJob = j;
@@ -307,13 +325,22 @@
           paperSize: ui.paperSelect.value,
           isDuplex: ui.duplexToggle.checked && currentJob.numPages > 1,
         };
-        const resp = await fetch('/create-payment-intent', {
+        const resp = await fetchWithTimeout('/create-payment-intent', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(options),
-        });
+        }, 15000);
         const j = await resp.json().catch(() => ({}));
-        if (!resp.ok) return showMessage(j.error || 'Failed to create payment', 'error');
+        if (!resp.ok) {
+          if (resp.status === 409 && j.alreadyPaid) {
+            paymentConfirmed = true;
+            ui.retryPrintOptionsBtn.hidden = false;
+          }
+          return showMessage(j.error || 'Failed to create payment', 'error');
+        }
+        paymentConfirmed = false;
+        ui.payButton.textContent = 'Pay and Print';
+        ui.retryPrintOptionsBtn.hidden = true;
 
         unmountPaymentElement();
         if (j.mock || mockPayments) {
@@ -337,40 +364,62 @@
       }
     }
 
+    async function executePrintAndFinish() {
+      showMessage('Payment confirmed. Sending to printer...', 'info');
+      const pr = await fetchWithTimeout('/print', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printCode }),
+      }, 45000);
+      const jr = await pr.json().catch(() => ({}));
+      if (!pr.ok) throw new Error(jr.error || 'Print failed');
+
+      ui.optionsContainer.hidden = true;
+      ui.paymentContainer.hidden = true;
+      ui.doneContainer.hidden = false;
+      showMessage('', 'clear');
+
+      let secs = 8;
+      ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+      resetTimer = setInterval(() => {
+        secs -= 1;
+        if (secs <= 0) {
+          resetKiosk();
+        } else {
+          ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
+        }
+      }, 1000);
+    }
+
+    async function handleRetryPrintOnly() {
+      ui.retryPrintOptionsBtn.disabled = true;
+      try {
+        await executePrintAndFinish();
+      } catch (err) {
+        const msg = err?.name === 'AbortError'
+          ? 'Printer request timed out. You were already charged — tap Retry Print again.'
+          : (err.message || 'Print failed. Tap Retry Print to try again.');
+        showMessage(msg, 'error');
+        ui.retryPrintOptionsBtn.disabled = false;
+      }
+    }
+
     async function handlePayAndPrint(e) {
       e.preventDefault();
       setLoading(true);
       try {
-        if (!mockPayments) {
+        if (!mockPayments && !paymentConfirmed) {
           const { error } = await stripe.confirmPayment({ elements, redirect: 'if_required' });
           if (error) throw error;
+          paymentConfirmed = true;
+          ui.payButton.textContent = 'Retry Print';
         }
-        showMessage('Payment succeeded. Sending to printer...', 'info');
-
-        const pr = await fetch('/print', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ printCode }),
-        });
-        const jr = await pr.json().catch(() => ({}));
-        if (!pr.ok) throw new Error(jr.error || 'Print failed');
-
-        ui.paymentContainer.hidden = true;
-        ui.doneContainer.hidden = false;
-        showMessage('', 'clear');
-
-        let secs = 8;
-        ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
-        resetTimer = setInterval(() => {
-          secs -= 1;
-          if (secs <= 0) {
-            resetKiosk();
-          } else {
-            ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
-          }
-        }, 1000);
+        await executePrintAndFinish();
       } catch (err) {
-        showMessage(err.message || 'Payment/print failed', 'error');
+        const msg = err?.name === 'AbortError'
+          ? 'Printer request timed out. Tap Retry Print to try again without being charged again.'
+          : (err.message || 'Payment/print failed');
+        showMessage(msg, 'error');
         setLoading(false);
       }
     }

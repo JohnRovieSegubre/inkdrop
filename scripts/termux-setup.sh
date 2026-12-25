@@ -3,10 +3,12 @@ set -euo pipefail
 
 echo "==> Updating Termux packages..."
 pkg update -y
-pkg install -y nodejs-lts git libvips
+pkg install -y nodejs-lts git libvips iproute2
 
 echo "==> Installing InkDrop Node dependencies..."
 npm install
+echo "==> Ensuring sharp WebAssembly runtime for Android ARM64..."
+npm install --cpu=wasm32 sharp@latest
 
 if [ ! -f .env ]; then
   cp .env.example .env

@@ -357,4 +357,69 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 			assert.doesNotMatch(content, /<link[^>]+href=["']https?:\/\//i, `${file} must not load external stylesheets`);
 		}
 	});
+
+	it('marks printer not ready on offline-report reason or missing application/pdf support', async () => {
+		const { TAG_MIME_MEDIA_TYPE } = require('../printer');
+		let scenario = 'offline';
+		const mockIpp = http.createServer((req, res) => {
+			req.resume();
+			req.on('end', () => {
+				const attrs = scenario === 'offline'
+					? [
+						encodeAttr(TAG_ENUM, 'printer-state', 3),
+						encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+						encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'offline-report'),
+						encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format-supported', 'application/pdf'),
+					]
+					: [
+						encodeAttr(TAG_ENUM, 'printer-state', 3),
+						encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+						encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'none'),
+						encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format-supported', 'image/urf'),
+					];
+				const reply = Buffer.concat([
+					Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+					Buffer.from([0x01]),
+					Buffer.from([0x04]),
+					...attrs,
+					Buffer.from([0x03]),
+				]);
+				res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+				res.end(reply);
+			});
+		});
+
+		await new Promise((resolve) => mockIpp.listen(0, '127.0.0.1', resolve));
+		try {
+			const port = mockIpp.address().port;
+			const cfg = { mode: 'ipp', ip: '127.0.0.1', port, uri: `ipp://127.0.0.1:${port}/ipp/print`, allowInsecureTls: false };
+
+			scenario = 'offline';
+			const r1 = await checkPrinterReady(cfg);
+			assert.equal(r1.ready, false);
+			assert.deepEqual(r1.fatalReasons, ['offline']);
+
+			scenario = 'no-pdf';
+			const r2 = await checkPrinterReady(cfg);
+			assert.equal(r2.ready, false);
+			assert.equal(r2.pdfSupported, false);
+		} finally {
+			await new Promise((resolve) => mockIpp.close(resolve));
+		}
+	});
+
+	it('probes TCP reachability in pjl mode', async () => {
+		const net = require('node:net');
+		const tcpServer = net.createServer((sock) => sock.end());
+		await new Promise((resolve) => tcpServer.listen(0, '127.0.0.1', resolve));
+		const openPort = tcpServer.address().port;
+		try {
+			const up = await checkPrinterReady({ mode: 'pjl', ip: '127.0.0.1', port: openPort });
+			assert.equal(up.ready, true);
+		} finally {
+			await new Promise((resolve) => tcpServer.close(resolve));
+		}
+		const down = await checkPrinterReady({ mode: 'pjl', ip: '127.0.0.1', port: openPort });
+		assert.equal(down.ready, false);
+	});
 });

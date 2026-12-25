@@ -36,7 +36,7 @@ const FATAL_PRINTER_REASONS = new Set([
 	'interlock-open',
 	'toner-empty',
 	'marker-supply-empty',
-	'offline-report',
+	'offline',
 	'paused',
 	'fuser-over-temp',
 	'fuser-under-temp',
@@ -295,9 +295,37 @@ async function sendIppWithFallback(printerUri, buildArgs, httpOpts) {
 	return res;
 }
 
+function probeTcpPort(host, port, timeoutMs = 3000) {
+	return new Promise((resolve) => {
+		const socket = net.createConnection({ host, port });
+		let settled = false;
+		const finish = (ok, error) => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			resolve(ok ? { ok: true } : { ok: false, error });
+		};
+		socket.setTimeout(timeoutMs);
+		socket.on('connect', () => finish(true));
+		socket.on('timeout', () => finish(false, `TCP probe timed out after ${timeoutMs}ms`));
+		socket.on('error', (err) => finish(false, err.message));
+	});
+}
+
 async function checkPrinterReady(cfg = getPrinterConfig()) {
+	if (cfg.mode === 'simulate') {
+		return { ready: true, mode: 'simulate', simulated: true };
+	}
+	if (cfg.mode === 'pjl') {
+		const probe = await probeTcpPort(cfg.ip, cfg.port, 3000);
+		return {
+			ready: probe.ok,
+			mode: 'pjl',
+			reason: probe.ok ? undefined : `Cannot reach PJL printer at ${cfg.ip}:${cfg.port} (${probe.error})`,
+		};
+	}
 	if (cfg.mode !== 'ipp') {
-		return { ready: true, mode: cfg.mode, simulated: cfg.mode === 'simulate' };
+		return { ready: false, mode: cfg.mode, reason: `Unsupported PRINTER_MODE: ${cfg.mode}` };
 	}
 	const opAttrs = [
 		encodeAttr(TAG_CHARSET, 'attributes-charset', 'utf-8'),
@@ -325,7 +353,11 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 	const normalizedReasons = reasons.map((r) => String(r).replace(/-(report|warning|error)$/i, ''));
 	const fatal = normalizedReasons.filter((r) => FATAL_PRINTER_REASONS.has(r));
 	const accepting = p['printer-is-accepting-jobs'] !== false;
-	const ready = state !== 5 && accepting && fatal.length === 0;
+	const rawFormats = p['document-format-supported'];
+	const documentFormats = Array.isArray(rawFormats) ? rawFormats : (rawFormats ? [rawFormats] : []);
+	const pdfSupported = documentFormats.length === 0
+		|| documentFormats.some((f) => String(f).toLowerCase() === 'application/pdf');
+	const ready = state !== 5 && accepting && fatal.length === 0 && pdfSupported;
 	return {
 		ready,
 		mode: 'ipp',
@@ -333,7 +365,9 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 		accepting,
 		reasons,
 		fatalReasons: fatal,
-		documentFormats: p['document-format-supported'] || [],
+		documentFormats,
+		pdfSupported,
+		reason: !pdfSupported ? 'Printer does not advertise application/pdf support' : undefined,
 	};
 }
 
@@ -349,13 +383,29 @@ async function sendPrintJob(pdfBuffer, { jobName = 'InkDrop Job', printOptions =
 		const payload = buildPjlJob(pdfBuffer, printOptions);
 		await new Promise((resolve, reject) => {
 			const socket = net.createConnection({ host: cfg.ip, port: cfg.port });
+			let settled = false;
 			socket.setTimeout(30000);
-			socket.on('timeout', () => socket.destroy(new Error('PJL TCP print timed out after 30000ms')));
-			socket.on('error', reject);
+			socket.on('timeout', () => {
+				if (!settled) {
+					settled = true;
+					socket.destroy(new Error('PJL TCP print timed out after 30000ms'));
+				}
+			});
+			socket.on('error', (err) => {
+				if (!settled) {
+					settled = true;
+					reject(err);
+				}
+			});
 			socket.on('connect', () => {
 				socket.end(payload);
 			});
-			socket.on('finish', resolve);
+			socket.on('close', (hadError) => {
+				if (!settled && !hadError) {
+					settled = true;
+					resolve();
+				}
+			});
 		});
 		return { protocol: 'pjl-9100', message: 'Sent to cabinet printer via PJL/9100', printOptions };
 	}
@@ -380,7 +430,7 @@ async function sendPrintJob(pdfBuffer, { jobName = 'InkDrop Job', printOptions =
 			cfg.uri,
 			{
 				operationId: IPP_OP_PRINT_JOB,
-				requestId: Math.floor(Date.now() % 0x7fffffff),
+				requestId: (Math.floor(Date.now()) % 0x7ffffffe) + 1,
 				operationAttributes: opAttrs,
 				jobAttributes: jobAttrs,
 				documentBuffer: pdfBuffer,

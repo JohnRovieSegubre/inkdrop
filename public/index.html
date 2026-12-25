@@ -108,10 +108,13 @@
             formData.append('file', file);
             uploadButton.disabled = true;
 
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 60000);
             try {
                 const response = await fetch('/upload', {
                     method: 'POST',
                     body: formData,
+                    signal: controller.signal,
                 });
 
                 const result = await response.json().catch(() => ({}));
@@ -127,9 +130,13 @@
                 resultContainer.hidden = false;
             } catch (error) {
                 console.error('Upload error:', error);
-                messageArea.textContent = error.message || 'An error occurred during upload. Please try again.';
+                const msg = error?.name === 'AbortError'
+                    ? 'Upload timed out. Please check your connection and try again.'
+                    : (error.message || 'An error occurred during upload. Please try again.');
+                messageArea.textContent = msg;
                 messageArea.className = 'message message-error';
             } finally {
+                clearTimeout(timer);
                 uploadButton.disabled = false;
             }
         });
