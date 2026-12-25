@@ -8,11 +8,15 @@
   --orange-100: #ffedd5;
   --amber-50: #fffbeb;
   --amber-700: #b45309;
+  --green-50: #f0fdf4;
   --green-500: #22c55e;
   --green-600: #16a34a;
   --green-700: #15803d;
   --blue-600: #2563eb;
+  --red-50: #fef2f2;
   --red-600: #dc2626;
+  --red-700: #b91c1c;
+  --gray-50: #f9fafb;
   --gray-100: #f3f4f6;
   --gray-200: #e5e7eb;
   --gray-300: #d1d5db;
@@ -151,6 +155,14 @@ button, input, select, textarea {
   gap: 0.5rem;
 }
 
+.row-justify-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  flex-wrap: wrap;
+}
+
 .label {
   display: block;
   margin-bottom: 0.375rem;
@@ -217,7 +229,7 @@ button, input, select, textarea {
 .code-input {
   width: 100%;
   min-height: 60px;
-  margin-top: 1rem;
+  margin-top: 0.5rem;
   padding: 0.875rem;
   text-align: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -319,6 +331,12 @@ button, input, select, textarea {
   font-size: 0.9375rem;
 }
 
+.btn-secondary {
+  background-color: var(--gray-200);
+  color: var(--gray-800);
+  font-size: 0.9375rem;
+}
+
 .btn-stepper {
   min-height: 44px;
   min-width: 44px;
@@ -344,9 +362,12 @@ button, input, select, textarea {
   .btn-primary:hover:not(:disabled) { background-color: var(--brand-orange-hover); }
   .btn-green:hover:not(:disabled) { background-color: var(--green-700); }
   .btn-soft:hover:not(:disabled) { background-color: var(--orange-100); }
+  .btn-secondary:hover:not(:disabled) { background-color: var(--gray-300); }
   .btn-stepper:hover:not(:disabled) { background-color: var(--gray-300); }
   .btn-link:hover { color: var(--gray-800); }
   .file-input::file-selector-button:hover { background-color: var(--orange-100); }
+  .keypad-btn:hover:not(:disabled) { background-color: var(--gray-200); }
+  .keypad-btn-action:hover:not(:disabled) { background-color: var(--orange-100); }
 }
 
 .btn:focus-visible,
@@ -354,7 +375,8 @@ button, input, select, textarea {
 .code-input:focus-visible,
 .select-input:focus-visible,
 .copies-input:focus-visible,
-.file-input:focus-visible {
+.file-input:focus-visible,
+.keypad-btn:focus-visible {
   outline: 2px solid transparent;
   outline-offset: 2px;
   box-shadow: 0 0 0 3px rgba(255, 107, 0, 0.45);
@@ -395,6 +417,183 @@ button, input, select, textarea {
 .font-semibold { font-weight: 600; }
 .text-dark { color: var(--gray-800); }
 .text-strong { font-weight: 700; }
+
+/* --- Printer status indicators --- */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.55rem 0.875rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-align: center;
+  border: 1px solid transparent;
+}
+
+.status-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background-color: currentColor;
+}
+
+.status-ok {
+  background-color: var(--green-50);
+  color: var(--green-700);
+  border-color: #bbf7d0;
+}
+
+.status-warn {
+  background-color: var(--amber-50);
+  color: var(--amber-700);
+  border-color: var(--orange-100);
+}
+
+.status-err {
+  background-color: var(--red-50);
+  color: var(--red-700);
+  border-color: #fecaca;
+}
+
+/* --- On-screen touchscreen numeric keypad --- */
+.keypad-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.keypad-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 52px;
+  border-radius: 0.5rem;
+  background-color: var(--gray-100);
+  color: var(--gray-800);
+  border: 1px solid var(--gray-200);
+  font-size: 1.25rem;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  transition: background-color 0.12s ease, transform 0.08s ease;
+}
+
+.keypad-btn:active {
+  transform: scale(0.96);
+}
+
+.keypad-btn-action {
+  background-color: var(--orange-50);
+  color: var(--brand-orange);
+  border-color: var(--orange-100);
+  font-size: 0.9375rem;
+}
+
+/* --- Offline Upload QR card --- */
+.qr-card {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+}
+
+.qr-box {
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+  background-color: var(--white);
+  border: 1px solid var(--gray-200);
+  border-radius: 0.375rem;
+  padding: 0.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.qr-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  color: var(--gray-700);
+  overflow-wrap: anywhere;
+  margin-top: 0.25rem;
+}
+
+/* --- Pricing breakdown & receipt metadata --- */
+.pricing-breakdown {
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.375rem;
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  font-size: 0.8125rem;
+  color: var(--gray-600);
+  text-align: center;
+}
+
+.receipt-meta {
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  font-size: 0.875rem;
+  color: var(--gray-700);
+}
+
+.receipt-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--gray-800);
+}
+
+/* --- Idle timeout modal --- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background-color: rgba(26, 26, 26, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 24rem;
+  background-color: var(--white);
+  border-radius: 0.625rem;
+  border-top: 6px solid var(--brand-orange);
+  padding: 1.5rem;
+  text-align: center;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35);
+}
 
 @media (min-width: 768px) and (orientation: landscape) {
   .card-kiosk {

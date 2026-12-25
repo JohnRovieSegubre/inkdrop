@@ -59,6 +59,11 @@ const MAX_UPLOAD_MB = Math.max(1, parseInt(process.env.MAX_UPLOAD_MB || '25', 10
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 const JOB_TTL_MINUTES = Math.max(5, parseInt(process.env.JOB_TTL_MINUTES || '120', 10) || 120);
 const JOB_TTL_MS = JOB_TTL_MINUTES * 60 * 1000;
+const PAID_JOB_RETENTION_HOURS = Math.max(1, parsePositiveInt(process.env.PAID_JOB_RETENTION_HOURS, 24) || 24);
+const PAID_JOB_RETENTION_MS = Math.max(JOB_TTL_MS, PAID_JOB_RETENTION_HOURS * 60 * 60 * 1000);
+const MIN_CHARGE_CENTS = Math.max(50, parsePositiveInt(process.env.MIN_CHARGE_CENTS, 50));
+const CURRENCY = String(process.env.CURRENCY || 'cad').trim().toLowerCase() || 'cad';
+const SUPPORT_CONTACT = String(process.env.SUPPORT_CONTACT || '').trim() || null;
 const MAX_COPIES = 99;
 const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
 
@@ -139,6 +144,13 @@ function sanitizeOriginalName(rawName, fallback) {
 	return (base || fallback).slice(0, 120);
 }
 
+// helper: short human-readable receipt reference from a PaymentIntent ID
+function formatPaymentReference(piId) {
+	const cleaned = String(piId || '').replace(/[^a-zA-Z0-9]/g, '');
+	if (!cleaned) return null;
+	return cleaned.slice(-6).toUpperCase();
+}
+
 // helper: read/write mapping atomically (temp file + rename)
 function readCodes() {
 	try {
@@ -168,6 +180,16 @@ function generateUniquePrintCode(codes) {
 	throw new Error('Could not generate a unique print code.');
 }
 
+function unlinkJobFile(job) {
+	if (!job || !job.filename) return;
+	const fp = path.join(uploadsDir, path.basename(job.filename));
+	try {
+		if (fs.existsSync(fp)) fs.unlinkSync(fp);
+	} catch (e) {
+		console.warn('Could not delete expired file:', e.message);
+	}
+}
+
 function cleanupExpiredJobs() {
 	pruneLookupHits();
 	const codes = readCodes();
@@ -177,15 +199,31 @@ function cleanupExpiredJobs() {
 	for (const [code, job] of Object.entries(codes)) {
 		if (printingCodes.has(code)) continue;
 		const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
-		if (createdAt > 0 && now - createdAt > JOB_TTL_MS) {
-			if (job.filename) {
-				const fp = path.join(uploadsDir, path.basename(job.filename));
-				try {
-					if (fs.existsSync(fp)) fs.unlinkSync(fp);
-				} catch (e) {
-					console.warn('Could not delete expired file:', e.message);
+		const isPaidUnprinted = job.paid === true && job.printed !== true;
+		const hasUnverifiedLivePi = !MOCK_PAYMENTS
+			&& Boolean(job.paymentIntentId)
+			&& !String(job.paymentIntentId).startsWith('pi_mock_')
+			&& job.printed !== true;
+
+		if (isPaidUnprinted || hasUnverifiedLivePi) {
+			const anchorTs = typeof job.paidAt === 'number' && job.paidAt > 0 ? job.paidAt : createdAt;
+			if (anchorTs > 0 && now - anchorTs <= PAID_JOB_RETENTION_MS) {
+				if (createdAt > 0 && now - createdAt > JOB_TTL_MS && !job.expiredUnprinted) {
+					job.expiredUnprinted = true;
+					changed = true;
 				}
+				continue;
 			}
+			if (anchorTs > 0 && now - anchorTs > PAID_JOB_RETENTION_MS) {
+				unlinkJobFile(job);
+				delete codes[code];
+				changed = true;
+			}
+			continue;
+		}
+
+		if (createdAt > 0 && now - createdAt > JOB_TTL_MS) {
+			unlinkJobFile(job);
 			delete codes[code];
 			changed = true;
 		}
@@ -201,8 +239,41 @@ function isImageFile(mimetype) {
 	return ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/webp'].includes(mimetype);
 }
 
-// Helper: convert image buffer to single-page PDF buffer
-async function convertImageToPdf(imageBuffer) {
+// Helper: compute orientation-aware paper dimensions and centered draw box
+function fitImageToPaper(width, height, paperSize = 'letter', marginPt = 16) {
+	const safeW = Number(width) > 0 ? Number(width) : 612;
+	const safeH = Number(height) > 0 ? Number(height) : 792;
+	const normalizedPaper = String(paperSize || 'letter').toLowerCase() === 'legal' ? 'legal' : 'letter';
+	let pageWidth = 612;
+	let pageHeight = normalizedPaper === 'legal' ? 1008 : 792;
+	const isLandscape = safeW > safeH;
+
+	if (isLandscape) {
+		[pageWidth, pageHeight] = [pageHeight, pageWidth];
+	}
+
+	const maxWidth = Math.max(1, pageWidth - marginPt * 2);
+	const maxHeight = Math.max(1, pageHeight - marginPt * 2);
+	const scale = Math.min(maxWidth / safeW, maxHeight / safeH, 1);
+	const scaledWidth = Math.round(safeW * scale);
+	const scaledHeight = Math.round(safeH * scale);
+	const x = (pageWidth - scaledWidth) / 2;
+	const y = (pageHeight - scaledHeight) / 2;
+
+	return {
+		pageWidth,
+		pageHeight,
+		scaledWidth,
+		scaledHeight,
+		x,
+		y,
+		orientation: isLandscape ? 'landscape' : 'portrait',
+		paperSize: normalizedPaper,
+	};
+}
+
+// Helper: convert image buffer to single-page orientation-aware PDF buffer
+async function convertImageToPdf(imageBuffer, paperSize = 'letter') {
 	const MAX_IMAGE_PIXELS = 40_000_000;
 	const { data: pngBuffer, info } = await sharp(imageBuffer, { limitInputPixels: MAX_IMAGE_PIXELS })
 		.rotate()
@@ -211,21 +282,40 @@ async function convertImageToPdf(imageBuffer) {
 	const width = info.width || 612;
 	const height = info.height || 792;
 
-	// Scale to fit on letter page with margins
-	const maxWidth = 580;
-	const maxHeight = 760;
-	const scale = Math.min(maxWidth / width, maxHeight / height, 1);
-	const scaledWidth = Math.round(width * scale);
-	const scaledHeight = Math.round(height * scale);
-
+	const fit = fitImageToPaper(width, height, paperSize, 16);
 	const pdfDoc = await PDFDocument.create();
-	const page = pdfDoc.addPage([612, 792]);
+	const page = pdfDoc.addPage([fit.pageWidth, fit.pageHeight]);
 	const pngImage = await pdfDoc.embedPng(pngBuffer);
-	const x = (612 - scaledWidth) / 2;
-	const y = (792 - scaledHeight) / 2;
-	page.drawImage(pngImage, { x, y, width: scaledWidth, height: scaledHeight });
+	page.drawImage(pngImage, {
+		x: fit.x,
+		y: fit.y,
+		width: fit.scaledWidth,
+		height: fit.scaledHeight,
+	});
 
 	return await pdfDoc.save();
+}
+
+// Helper: re-fit an image-generated PDF onto the requested paper size (e.g., Legal)
+async function refitPdfForPaper(pdfBuffer, paperSize = 'legal', marginPt = 16) {
+	const srcDoc = await PDFDocument.load(pdfBuffer);
+	const outDoc = await PDFDocument.create();
+	const srcPages = srcDoc.getPages();
+
+	for (const srcPage of srcPages) {
+		const { width, height } = srcPage.getSize();
+		const fit = fitImageToPaper(width, height, paperSize, marginPt);
+		const embedded = await outDoc.embedPage(srcPage);
+		const outPage = outDoc.addPage([fit.pageWidth, fit.pageHeight]);
+		outPage.drawPage(embedded, {
+			x: fit.x,
+			y: fit.y,
+			width: fit.scaledWidth,
+			height: fit.scaledHeight,
+		});
+	}
+
+	return Buffer.from(await outDoc.save());
 }
 
 function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }) {
@@ -236,7 +326,7 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 	if (effectiveDuplex) pricePerCopy *= pricing.duplexDiscount;
 	const calculatedAmount = Math.round(pricePerCopy * copies);
 	return {
-		finalAmountInCents: Math.max(calculatedAmount, 50),
+		finalAmountInCents: Math.max(calculatedAmount, MIN_CHARGE_CENTS),
 		effectiveDuplex,
 	};
 }
@@ -258,17 +348,22 @@ app.get('/printer/status', async (req, res) => {
 	}
 });
 
-// GET /config -> publishable key + pricing for kiosk
+// GET /config -> publishable key + pricing + retention/support metadata for upload & kiosk
 app.get('/config', (req, res) => {
 	res.json({
 		publishableKey: hasRealStripePublishableKey() ? process.env.STRIPE_PUBLISHABLE_KEY.trim() : null,
 		mockPayments: MOCK_PAYMENTS,
 		maxUploadMb: MAX_UPLOAD_MB,
+		jobTtlMinutes: JOB_TTL_MINUTES,
+		supportContact: SUPPORT_CONTACT,
 		pricing: {
 			bw: pricing.bw,
 			color: pricing.color,
 			legalMultiplier: pricing.legalMultiplier,
 			duplexDiscount: pricing.duplexDiscount,
+			minChargeCents: MIN_CHARGE_CENTS,
+			minChargeDollars: Number((MIN_CHARGE_CENTS / 100).toFixed(2)),
+			currency: CURRENCY,
 		},
 	});
 });
@@ -348,8 +443,8 @@ app.post('/upload', (req, res, next) => {
 	}
 });
 
-// POST /get-job-details -> kiosk fetches file metadata for code
-app.post('/get-job-details', (req, res) => {
+// POST /get-job-details -> kiosk fetches file metadata + paid retry status for code
+app.post('/get-job-details', async (req, res) => {
 	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
 	if (isRateLimited(clientIp)) {
 		return res.status(429).json({ error: 'Too many code lookups. Please wait a few minutes and try again.' });
@@ -368,11 +463,44 @@ app.post('/get-job-details', (req, res) => {
 		return res.status(404).json({ error: 'Invalid Print Code.' });
 	}
 
+	let alreadyPaid = Boolean(job.paid);
+	let paymentReference = job.paymentReference || formatPaymentReference(job.paymentIntentId);
+	let paidAt = typeof job.paidAt === 'number' && job.paidAt > 0 ? job.paidAt : null;
+
+	if (!MOCK_PAYMENTS && !alreadyPaid && job.paymentIntentId && !String(job.paymentIntentId).startsWith('pi_mock_')) {
+		try {
+			const pi = await stripe.paymentIntents.retrieve(job.paymentIntentId);
+			if (pi.status === 'succeeded') {
+				alreadyPaid = true;
+				paidAt = paidAt || Date.now();
+				paymentReference = formatPaymentReference(job.paymentIntentId);
+				const latestCodes = readCodes();
+				if (latestCodes[rawCode]) {
+					latestCodes[rawCode].paid = true;
+					latestCodes[rawCode].paidAt = latestCodes[rawCode].paidAt || paidAt;
+					latestCodes[rawCode].paymentReference = paymentReference;
+					writeCodes(latestCodes);
+				}
+			}
+		} catch (err) {
+			console.warn('Could not verify PaymentIntent during job lookup:', err.message);
+		}
+	}
+
+	const createdAt = typeof job.createdAt === 'number' && job.createdAt > 0 ? job.createdAt : Date.now();
+	const hasProtectedRetention = alreadyPaid || (!MOCK_PAYMENTS && Boolean(job.paymentIntentId) && !String(job.paymentIntentId).startsWith('pi_mock_'));
+	const anchorTs = hasProtectedRetention && paidAt ? paidAt : createdAt;
+	const ttlMs = hasProtectedRetention ? PAID_JOB_RETENTION_MS : JOB_TTL_MS;
+	const expiresAt = new Date(anchorTs + ttlMs).toISOString();
+
 	res.json({
 		filename: job.filename,
 		originalName: job.originalName || job.filename,
 		numPages: job.numPages,
 		isImage: Boolean(job.isImage),
+		alreadyPaid,
+		paymentReference: alreadyPaid ? paymentReference : null,
+		expiresAt,
 	});
 });
 
@@ -400,6 +528,16 @@ app.post('/create-payment-intent', async (req, res) => {
 	const codes = readCodes();
 	const job = codes[rawCode];
 	if (!job) return res.status(404).json({ error: 'Invalid Print Code.' });
+
+	if (job.paid === true) {
+		return res.status(409).json({
+			error: 'Payment already succeeded for this print code. Click Retry Print instead of paying again.',
+			alreadyPaid: true,
+			paymentStatus: 'succeeded',
+			paymentReference: job.paymentReference || formatPaymentReference(job.paymentIntentId),
+			supportContact: SUPPORT_CONTACT,
+		});
+	}
 
 	const { finalAmountInCents, effectiveDuplex } = calculateAmountCents({
 		numPages: job.numPages,
@@ -449,10 +587,22 @@ app.post('/create-payment-intent', async (req, res) => {
 		try {
 			const existingPi = await stripe.paymentIntents.retrieve(job.paymentIntentId);
 			if (existingPi.status === 'succeeded' || existingPi.status === 'processing') {
+				const existingRef = formatPaymentReference(job.paymentIntentId);
+				if (existingPi.status === 'succeeded') {
+					const latestCodes = readCodes();
+					if (latestCodes[rawCode]) {
+						latestCodes[rawCode].paid = true;
+						latestCodes[rawCode].paidAt = latestCodes[rawCode].paidAt || Date.now();
+						latestCodes[rawCode].paymentReference = existingRef;
+						writeCodes(latestCodes);
+					}
+				}
 				return res.status(409).json({
 					error: 'Payment already succeeded or is processing for this print code. Click Retry Print instead of paying again.',
 					alreadyPaid: existingPi.status === 'succeeded',
 					paymentStatus: existingPi.status,
+					paymentReference: existingRef,
+					supportContact: SUPPORT_CONTACT,
 				});
 			}
 			if (existingPi.status !== 'canceled') {
@@ -466,7 +616,7 @@ app.post('/create-payment-intent', async (req, res) => {
 	try {
 		const paymentIntent = await stripe.paymentIntents.create({
 			amount: finalAmountInCents,
-			currency: 'cad',
+			currency: CURRENCY,
 			automatic_payment_methods: { enabled: true },
 			metadata: {
 				printCode: rawCode,
@@ -508,8 +658,14 @@ app.post('/print', async (req, res) => {
 	const filePath = path.join(uploadsDir, path.basename(job.filename));
 	if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found.' });
 
+	let verifiedPaymentRef = job.paymentReference || formatPaymentReference(job.paymentIntentId);
+
 	if (printingCodes.has(rawCode)) {
-		return res.status(409).json({ error: 'This print job is already printing. Please wait.' });
+		return res.status(409).json({
+			error: 'This print job is already printing. Please wait.',
+			paymentReference: verifiedPaymentRef,
+			supportContact: SUPPORT_CONTACT,
+		});
 	}
 	printingCodes.add(rawCode);
 
@@ -525,6 +681,17 @@ app.post('/print', async (req, res) => {
 			metadata = paymentIntent.metadata || {};
 		}
 
+		verifiedPaymentRef = formatPaymentReference(job.paymentIntentId);
+
+		// Persist paid status before sending to printer so a print failure protects the paid job from TTL cleanup
+		const prePrintCodes = readCodes();
+		if (prePrintCodes[rawCode]) {
+			prePrintCodes[rawCode].paid = true;
+			prePrintCodes[rawCode].paidAt = prePrintCodes[rawCode].paidAt || Date.now();
+			prePrintCodes[rawCode].paymentReference = verifiedPaymentRef;
+			writeCodes(prePrintCodes);
+		}
+
 		const { copies = '1', isColor = 'false', paperSize = 'letter', isDuplex = 'false' } = metadata;
 
 		const printOptions = {
@@ -535,7 +702,10 @@ app.post('/print', async (req, res) => {
 		};
 
 		// Send PDF + printOptions via IPP (primary), PJL/9100 (fallback), or simulate
-		const pdfBuffer = fs.readFileSync(filePath);
+		let pdfBuffer = fs.readFileSync(filePath);
+		if (job.isImage && printOptions.paperSize === 'Legal') {
+			pdfBuffer = await refitPdfForPaper(pdfBuffer, 'legal');
+		}
 		const printResult = await sendPrintJob(pdfBuffer, {
 			jobName: job.originalName || job.filename,
 			printOptions,
@@ -552,10 +722,16 @@ app.post('/print', async (req, res) => {
 			message: printResult.message,
 			protocol: printResult.protocol,
 			printOptions,
+			paymentReference: verifiedPaymentRef,
+			supportContact: SUPPORT_CONTACT,
 		});
 	} catch (err) {
 		console.error('Printing error:', err);
-		res.status(500).json({ error: 'Failed to send to printer.' });
+		res.status(500).json({
+			error: 'Failed to send to printer.',
+			paymentReference: verifiedPaymentRef,
+			supportContact: SUPPORT_CONTACT,
+		});
 	} finally {
 		printingCodes.delete(rawCode);
 	}
@@ -585,4 +761,13 @@ if (require.main === module) {
 	});
 }
 
-module.exports = { app, calculateAmountCents, sanitizeOriginalName, cleanupExpiredJobs };
+module.exports = {
+	app,
+	calculateAmountCents,
+	sanitizeOriginalName,
+	cleanupExpiredJobs,
+	convertImageToPdf,
+	fitImageToPaper,
+	refitPdfForPaper,
+	formatPaymentReference,
+};
