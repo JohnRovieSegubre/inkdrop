@@ -10,20 +10,51 @@
 
 <body class="theme-dark">
   <div class="card card-kiosk stack-md">
+    <div id="printer-status-banner" class="status-banner status-warn" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="printer-status-text">Checking cabinet printer...</span>
+    </div>
+
     <div id="code-container" class="stack-md">
       <div class="text-center">
         <h1 class="brand-title">InkDrop</h1>
         <p class="brand-subtitle brand-subtitle-muted">Self-Service Printing</p>
       </div>
       <p class="text-center font-semibold text-dark">Enter your 6-digit code to start.</p>
-      <input id="code-input" inputmode="numeric" class="code-input" maxlength="6" placeholder="000000" />
+      <input id="code-input" inputmode="numeric" autocomplete="off" class="code-input" maxlength="6" placeholder="000000" aria-label="6-digit print code" />
+      <div id="code-keypad" class="keypad-grid" role="group" aria-label="Numeric keypad">
+        <button type="button" class="keypad-btn" data-key="1">1</button>
+        <button type="button" class="keypad-btn" data-key="2">2</button>
+        <button type="button" class="keypad-btn" data-key="3">3</button>
+        <button type="button" class="keypad-btn" data-key="4">4</button>
+        <button type="button" class="keypad-btn" data-key="5">5</button>
+        <button type="button" class="keypad-btn" data-key="6">6</button>
+        <button type="button" class="keypad-btn" data-key="7">7</button>
+        <button type="button" class="keypad-btn" data-key="8">8</button>
+        <button type="button" class="keypad-btn" data-key="9">9</button>
+        <button type="button" class="keypad-btn keypad-btn-action" data-key="clear">Clear</button>
+        <button type="button" class="keypad-btn" data-key="0">0</button>
+        <button type="button" class="keypad-btn keypad-btn-action" data-key="backspace" aria-label="Backspace">&#9003;</button>
+      </div>
       <button id="fetch-job-button" type="button" class="btn btn-primary btn-full btn-lg">Get Print Job</button>
+      <div id="upload-qr-card" class="qr-card">
+        <div id="upload-qr-container" class="qr-box" aria-label="QR code to upload a file"></div>
+        <div>
+          <p class="font-semibold text-dark body-sm">Need a print code?</p>
+          <p class="hint">Scan with your phone to upload a PDF or photo:</p>
+          <p id="upload-qr-url" class="qr-url"></p>
+        </div>
+      </div>
     </div>
 
     <div id="options-container" class="stack-sm" hidden>
       <div class="row-between">
         <h2 class="section-title">Customize Your Print</h2>
         <button id="cancel-job-button" type="button" class="btn-link">Change Code</button>
+      </div>
+      <div id="already-paid-banner" class="status-banner status-ok" hidden>
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="already-paid-text">Payment already received — tap Retry Print below.</span>
       </div>
       <p class="body-sm break-words">File: <span id="filename-display" class="font-semibold text-dark"></span></p>
       <p class="body-sm">Pages: <span id="pages-display" class="font-semibold text-dark"></span></p>
@@ -56,14 +87,16 @@
       <div>
         <label class="checkbox-row">
           <input id="duplex-toggle" type="checkbox" />
-          <span>Double-sided (Duplex)</span>
+          <span id="duplex-label">Double-sided (Duplex)</span>
         </label>
         <p id="duplex-hint" class="hint hint-muted" hidden>Requires 2 or more pages.</p>
       </div>
 
+      <div id="pricing-breakdown" class="pricing-breakdown"></div>
+
       <div class="text-center">
         <div>Total: <span id="total-price-display" class="total-amount">$0.50</span></div>
-        <p class="hint hint-muted">Minimum charge $0.50 CAD</p>
+        <p id="pricing-min-hint" class="hint hint-muted">Minimum charge $0.50 CAD</p>
       </div>
 
       <button id="proceed-to-payment-button" type="button" class="btn btn-green btn-full btn-lg">Proceed to Payment</button>
@@ -85,31 +118,71 @@
     <div id="done-container" class="text-center stack-md" hidden>
       <h2 class="success-title">Printed Successfully!</h2>
       <p class="body-sm">Your document has been sent to the printer and securely deleted.</p>
-      <button id="new-job-button" type="button" class="btn btn-primary btn-full btn-lg">Start New Print Job</button>
+      <div id="receipt-meta" class="receipt-meta stack-sm" hidden>
+        <p id="receipt-ref-row" hidden>Receipt Reference: <span id="receipt-ref" class="receipt-code"></span></p>
+        <p id="support-contact-row" class="hint" hidden>Need help? <span id="support-contact" class="font-semibold text-dark"></span></p>
+      </div>
+      <button id="new-job-button" type="button" class="btn btn-primary btn-full btn-lg">Done / Start New Print Job</button>
       <p id="reset-countdown" class="hint hint-muted"></p>
     </div>
 
     <div id="message-area" class="message"></div>
   </div>
 
+  <div id="idle-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="idle-modal-title" hidden>
+    <div class="modal-card stack-md">
+      <h2 id="idle-modal-title" class="section-title">Still there?</h2>
+      <p id="idle-modal-countdown" class="body-md">Resetting kiosk in 10s to protect your privacy.</p>
+      <div class="stack-sm">
+        <button id="idle-keep-working-button" type="button" class="btn btn-primary btn-full btn-lg">Keep Working</button>
+        <button id="idle-start-over-button" type="button" class="btn btn-secondary btn-full">Start Over</button>
+      </div>
+    </div>
+  </div>
+
   <script>
+    const IDLE_TIMEOUT_MS = 75000;
+    const IDLE_WARNING_SECONDS = 10;
+    const POST_PRINT_RESET_SECONDS = 15;
+
     let stripe = null;
     let elements = null;
     let paymentElementInstance = null;
     let mockPayments = false;
     let configReady = false;
     let paymentConfirmed = false;
-    let pricing = { bw: 25, color: 50, legalMultiplier: 1.25, duplexDiscount: 0.95 };
+    let isRequestInFlight = false;
+    let printerAvailable = true;
+    let supportContact = null;
+    let currentPaymentRef = null;
+    let pricing = {
+      bw: 25,
+      color: 50,
+      legalMultiplier: 1.25,
+      duplexDiscount: 0.95,
+      minChargeCents: 50,
+      currency: 'cad',
+    };
     let currentJob = {};
     let printCode = '';
     let resetTimer = null;
+    let idleTimer = null;
+    let idleModalTimer = null;
+    let printerPollTimer = null;
 
     const ui = {
+      printerBanner: document.getElementById('printer-status-banner'),
+      printerBannerText: document.getElementById('printer-status-text'),
       codeInput: document.getElementById('code-input'),
+      codeKeypad: document.getElementById('code-keypad'),
+      uploadQrContainer: document.getElementById('upload-qr-container'),
+      uploadQrUrl: document.getElementById('upload-qr-url'),
       fetchJobButton: document.getElementById('fetch-job-button'),
       cancelJobButton: document.getElementById('cancel-job-button'),
       backToOptionsButton: document.getElementById('back-to-options-button'),
       newJobButton: document.getElementById('new-job-button'),
+      alreadyPaidBanner: document.getElementById('already-paid-banner'),
+      alreadyPaidText: document.getElementById('already-paid-text'),
       filenameDisplay: document.getElementById('filename-display'),
       pagesDisplay: document.getElementById('pages-display'),
       copiesInput: document.getElementById('copies-input'),
@@ -118,7 +191,10 @@
       colorSelect: document.getElementById('color-select'),
       paperSelect: document.getElementById('paper-select'),
       duplexToggle: document.getElementById('duplex-toggle'),
+      duplexLabel: document.getElementById('duplex-label'),
       duplexHint: document.getElementById('duplex-hint'),
+      pricingBreakdown: document.getElementById('pricing-breakdown'),
+      pricingMinHint: document.getElementById('pricing-min-hint'),
       totalPrice: document.getElementById('total-price-display'),
       proceedBtn: document.getElementById('proceed-to-payment-button'),
       retryPrintOptionsBtn: document.getElementById('retry-print-options-button'),
@@ -129,10 +205,434 @@
       optionsContainer: document.getElementById('options-container'),
       codeContainer: document.getElementById('code-container'),
       doneContainer: document.getElementById('done-container'),
+      receiptMeta: document.getElementById('receipt-meta'),
+      receiptRefRow: document.getElementById('receipt-ref-row'),
+      receiptRef: document.getElementById('receipt-ref'),
+      supportContactRow: document.getElementById('support-contact-row'),
+      supportContactText: document.getElementById('support-contact'),
       resetCountdown: document.getElementById('reset-countdown'),
       finalAmountDisplay: document.getElementById('final-amount-display'),
       messageArea: document.getElementById('message-area'),
+      idleModal: document.getElementById('idle-modal'),
+      idleModalCountdown: document.getElementById('idle-modal-countdown'),
+      idleKeepWorkingBtn: document.getElementById('idle-keep-working-button'),
+      idleStartOverBtn: document.getElementById('idle-start-over-button'),
     };
+
+    // --- Minimal zero-dependency QR Code SVG encoder (ISO/IEC 18004, Versions 1-4, Byte mode, EC-L) ---
+    const QR = (() => {
+      const VERSIONS = [
+        null,
+        { size: 21, totalCw: 26, dataCw: 19, ecCw: 7, maxBytes: 17, align: [] },
+        { size: 25, totalCw: 44, dataCw: 34, ecCw: 10, maxBytes: 32, align: [6, 18] },
+        { size: 29, totalCw: 70, dataCw: 55, ecCw: 15, maxBytes: 53, align: [6, 22] },
+        { size: 33, totalCw: 100, dataCw: 80, ecCw: 20, maxBytes: 78, align: [6, 26] },
+      ];
+      const GF_EXP = new Uint8Array(512);
+      const GF_LOG = new Uint8Array(256);
+      let x = 1;
+      for (let i = 0; i < 255; i++) {
+        GF_EXP[i] = x;
+        GF_LOG[x] = i;
+        x <<= 1;
+        if (x & 0x100) x ^= 0x11d;
+      }
+      for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+
+      function gfMul(a, b) {
+        return (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+      }
+
+      function rsGeneratorPoly(degree) {
+        let poly = [1];
+        for (let i = 0; i < degree; i++) {
+          const next = new Array(poly.length + 1).fill(0);
+          for (let j = 0; j < poly.length; j++) {
+            next[j] ^= poly[j];
+            next[j + 1] ^= gfMul(poly[j], GF_EXP[i]);
+          }
+          poly = next;
+        }
+        return poly;
+      }
+
+      function rsComputeEc(data, ecCount) {
+        const gen = rsGeneratorPoly(ecCount);
+        const rem = new Uint8Array(ecCount);
+        for (let i = 0; i < data.length; i++) {
+          const factor = data[i] ^ rem[0];
+          for (let j = 0; j < ecCount - 1; j++) rem[j] = rem[j + 1];
+          rem[ecCount - 1] = 0;
+          if (factor !== 0) {
+            for (let j = 0; j < ecCount; j++) {
+              rem[j] ^= gfMul(gen[j + 1], factor);
+            }
+          }
+        }
+        return rem;
+      }
+
+      function computeFormatBits(mask) {
+        // EC Level L = 01
+        const data = (0b01 << 3) | mask;
+        let rem = data << 10;
+        const poly = 0b10100110111;
+        for (let bit = 14; bit >= 10; bit--) {
+          if ((rem >> bit) & 1) rem ^= poly << (bit - 10);
+        }
+        return ((data << 10) | rem) ^ 0b101010000010010;
+      }
+
+      function encodeBytes(text) {
+        if (typeof TextEncoder !== 'undefined') {
+          return Array.from(new TextEncoder().encode(text));
+        }
+        const out = [];
+        for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0xff);
+        return out;
+      }
+
+      function buildMatrix(text) {
+        const bytes = encodeBytes(text);
+        let ver = 0;
+        for (let v = 1; v <= 4; v++) {
+          if (bytes.length <= VERSIONS[v].maxBytes) { ver = v; break; }
+        }
+        if (!ver) return null;
+        const spec = VERSIONS[ver];
+
+        // Pack bit stream: Mode 0100 (4 bits) + length (8 bits) + payload + terminator + padding
+        const bits = [];
+        const pushBits = (val, len) => {
+          for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
+        };
+        pushBits(0b0100, 4);
+        pushBits(bytes.length, 8);
+        for (const b of bytes) pushBits(b, 8);
+        const capBits = spec.dataCw * 8;
+        const term = Math.min(4, capBits - bits.length);
+        for (let i = 0; i < term; i++) bits.push(0);
+        while (bits.length % 8 !== 0) bits.push(0);
+
+        const dataCw = [];
+        for (let i = 0; i < bits.length; i += 8) {
+          let byte = 0;
+          for (let j = 0; j < 8; j++) byte = (byte << 1) | bits[i + j];
+          dataCw.push(byte);
+        }
+        const padBytes = [0xec, 0x11];
+        let padIdx = 0;
+        while (dataCw.length < spec.dataCw) {
+          dataCw.push(padBytes[padIdx % 2]);
+          padIdx++;
+        }
+
+        const ecCw = rsComputeEc(dataCw, spec.ecCw);
+        const allCw = dataCw.concat(Array.from(ecCw));
+        const allBits = [];
+        for (const cw of allCw) {
+          for (let i = 7; i >= 0; i--) allBits.push((cw >> i) & 1);
+        }
+
+        const size = spec.size;
+        const base = Array.from({ length: size }, () => new Int8Array(size));
+        const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+
+        const setFunc = (r, c, val) => {
+          if (r < 0 || c < 0 || r >= size || c >= size) return;
+          base[r][c] = val ? 1 : 0;
+          isFunc[r][c] = 1;
+        };
+
+        const placeFinder = (row, col) => {
+          for (let dr = -1; dr <= 7; dr++) {
+            for (let dc = -1; dc <= 7; dc++) {
+              const r = row + dr;
+              const c = col + dc;
+              if (r < 0 || c < 0 || r >= size || c >= size) continue;
+              const inSquare = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+              const dark = inSquare && (
+                dr === 0 || dr === 6 || dc === 0 || dc === 6 ||
+                (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)
+              );
+              setFunc(r, c, dark ? 1 : 0);
+            }
+          }
+        };
+
+        placeFinder(0, 0);
+        placeFinder(0, size - 7);
+        placeFinder(size - 7, 0);
+
+        // Timing patterns
+        for (let i = 8; i < size - 8; i++) {
+          setFunc(6, i, i % 2 === 0 ? 1 : 0);
+          setFunc(i, 6, i % 2 === 0 ? 1 : 0);
+        }
+
+        // Alignment pattern (single bottom-right center for V2-V4)
+        if (spec.align.length === 2) {
+          const center = spec.align[1];
+          for (let dr = -2; dr <= 2; dr++) {
+            for (let dc = -2; dc <= 2; dc++) {
+              const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+              setFunc(center + dr, center + dc, dark ? 1 : 0);
+            }
+          }
+        }
+
+        // Reserve format info areas & dark module
+        for (let i = 0; i <= 8; i++) {
+          if (i !== 6) { setFunc(8, i, 0); setFunc(i, 8, 0); }
+        }
+        for (let i = size - 8; i < size; i++) {
+          setFunc(8, i, 0);
+          setFunc(i, 8, 0);
+        }
+        setFunc(4 * ver + 9, 8, 1);
+
+        // Place data bits in upward/downward zigzag
+        let bitIdx = 0;
+        let up = true;
+        for (let col = size - 1; col >= 1; col -= 2) {
+          if (col === 6) col--;
+          for (let step = 0; step < size; step++) {
+            const row = up ? (size - 1 - step) : step;
+            for (let dx = 0; dx < 2; dx++) {
+              const c = col - dx;
+              if (!isFunc[row][c]) {
+                base[row][c] = bitIdx < allBits.length ? allBits[bitIdx++] : 0;
+              }
+            }
+          }
+          up = !up;
+        }
+
+        // Evaluate 8 masks and pick lowest penalty
+        const maskFn = [
+          (r, c) => (r + c) % 2 === 0,
+          (r) => r % 2 === 0,
+          (_, c) => c % 3 === 0,
+          (r, c) => (r + c) % 3 === 0,
+          (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+          (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+          (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+          (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+        ];
+
+        let bestGrid = null;
+        let bestScore = Infinity;
+
+        for (let m = 0; m < 8; m++) {
+          const g = base.map((row) => Int8Array.from(row));
+          for (let r = 0; r < size; r++) {
+            for (let c = 0; c < size; c++) {
+              if (!isFunc[r][c] && maskFn[m](r, c)) g[r][c] ^= 1;
+            }
+          }
+          // Write format info
+          const fmt = computeFormatBits(m);
+          const fbit = (i) => (fmt >> i) & 1;
+          for (let i = 0; i <= 5; i++) g[8][i] = fbit(14 - i);
+          g[8][7] = fbit(8);
+          g[8][8] = fbit(7);
+          g[7][8] = fbit(6);
+          for (let i = 9; i < 15; i++) g[14 - i][8] = fbit(14 - i);
+          for (let i = 0; i < 8; i++) g[8][size - 1 - i] = fbit(i);
+          for (let i = 0; i < 7; i++) g[size - 7 + i][8] = fbit(14 - i);
+          g[4 * ver + 9][8] = 1;
+
+          // Score penalty (runs + 2x2 blocks + balance)
+          let score = 0;
+          let darkCount = 0;
+          for (let r = 0; r < size; r++) {
+            let runR = 1;
+            let runC = 1;
+            for (let c = 0; c < size; c++) {
+              darkCount += g[r][c];
+              if (c > 0) {
+                if (g[r][c] === g[r][c - 1]) runR++;
+                else { if (runR >= 5) score += 3 + (runR - 5); runR = 1; }
+                if (g[c][r] === g[c - 1][r]) runC++;
+                else { if (runC >= 5) score += 3 + (runC - 5); runC = 1; }
+              }
+              if (r < size - 1 && c < size - 1) {
+                const s = g[r][c] + g[r][c + 1] + g[r + 1][c] + g[r + 1][c + 1];
+                if (s === 0 || s === 4) score += 3;
+              }
+            }
+            if (runR >= 5) score += 3 + (runR - 5);
+            if (runC >= 5) score += 3 + (runC - 5);
+          }
+          const pct = Math.abs((darkCount * 100) / (size * size) - 50);
+          score += Math.floor(pct / 5) * 10;
+
+          if (score < bestScore) {
+            bestScore = score;
+            bestGrid = g;
+          }
+        }
+        return bestGrid;
+      }
+
+      function renderSvg(text) {
+        const grid = buildMatrix(text);
+        if (!grid) return null;
+        const size = grid.length;
+        const quiet = 2;
+        const dim = size + quiet * 2;
+        let pathData = '';
+        for (let r = 0; r < size; r++) {
+          for (let c = 0; c < size; c++) {
+            if (grid[r][c]) {
+              pathData += `M${c + quiet},${r + quiet}h1v1h-1z`;
+            }
+          }
+        }
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" role="img" aria-label="Upload QR code"><rect width="${dim}" height="${dim}" fill="#ffffff"/><path d="${pathData}" fill="#1a1a1a"/></svg>`;
+      }
+
+      return { renderSvg };
+    })();
+
+    function renderUploadQr() {
+      const uploadUrl = `${window.location.origin}/`;
+      ui.uploadQrUrl.textContent = uploadUrl;
+      const svg = QR.renderSvg(uploadUrl);
+      if (svg) {
+        ui.uploadQrContainer.innerHTML = svg;
+        ui.uploadQrContainer.hidden = false;
+      } else {
+        ui.uploadQrContainer.innerHTML = '';
+        ui.uploadQrContainer.hidden = true;
+      }
+    }
+
+    function formatCurrencyCents(cents) {
+      return `$${(cents / 100).toFixed(2)}`;
+    }
+
+    function formatCurrencyLabel() {
+      return String(pricing.currency || 'cad').toUpperCase();
+    }
+
+    function appendSupportAndRef(baseMessage, paymentRef, contact) {
+      const parts = [baseMessage];
+      const ref = paymentRef || currentPaymentRef;
+      const help = contact || supportContact;
+      if (ref) parts.push(`Ref: ${ref}.`);
+      if (help) parts.push(`Need help? ${help}`);
+      return parts.join(' ');
+    }
+
+    function setOptionsLocked(locked) {
+      ui.copiesDec.disabled = locked;
+      ui.copiesInc.disabled = locked;
+      ui.colorSelect.disabled = locked;
+      ui.paperSelect.disabled = locked;
+      ui.duplexToggle.disabled = locked || (Number(currentJob.numPages) <= 1);
+    }
+
+    function applyPrinterAvailability() {
+      ui.proceedBtn.disabled = !printerAvailable || isRequestInFlight;
+      ui.payButton.disabled = !printerAvailable || isRequestInFlight;
+    }
+
+    function setPrinterBanner(kind, text) {
+      ui.printerBanner.className = `status-banner ${kind}`;
+      ui.printerBannerText.textContent = text;
+    }
+
+    async function pollPrinterStatus() {
+      if (document.hidden) return;
+      try {
+        const resp = await fetchWithTimeout('/printer/status', {}, 8000);
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ready) {
+          printerAvailable = true;
+          const label = data.mode === 'simulate'
+            ? 'Cabinet Printer Ready (Demo Mode)'
+            : 'Cabinet Printer Online & Ready';
+          setPrinterBanner('status-ok', label);
+        } else {
+          printerAvailable = false;
+          const reason = Array.isArray(data.fatalReasons) && data.fatalReasons.length > 0
+            ? data.fatalReasons.join(', ')
+            : (data.error || 'Needs attention');
+          setPrinterBanner('status-err', `Printer Unavailable (${reason}) — payments paused`);
+        }
+      } catch (_) {
+        printerAvailable = true;
+        setPrinterBanner('status-warn', 'Could not verify printer status — retrying automatically');
+      }
+      applyPrinterAvailability();
+    }
+
+    function startPrinterPolling() {
+      if (printerPollTimer) clearInterval(printerPollTimer);
+      pollPrinterStatus();
+      printerPollTimer = setInterval(pollPrinterStatus, 30000);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollPrinterStatus();
+    });
+
+    // --- Kiosk Idle Auto-Reset (75s + 10s warning modal) ---
+    function isIdleTrackingActive() {
+      return !ui.optionsContainer.hidden || !ui.paymentContainer.hidden;
+    }
+
+    function clearIdleTimers() {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (idleModalTimer) {
+        clearInterval(idleModalTimer);
+        idleModalTimer = null;
+      }
+      ui.idleModal.hidden = true;
+    }
+
+    function openIdleModal() {
+      if (!isIdleTrackingActive()) return;
+      if (isRequestInFlight) {
+        scheduleIdleTimer();
+        return;
+      }
+      let secs = IDLE_WARNING_SECONDS;
+      ui.idleModalCountdown.textContent = `Resetting kiosk in ${secs}s to protect your privacy.`;
+      ui.idleModal.hidden = false;
+      if (idleModalTimer) clearInterval(idleModalTimer);
+      idleModalTimer = setInterval(() => {
+        if (isRequestInFlight) {
+          clearIdleTimers();
+          scheduleIdleTimer();
+          return;
+        }
+        secs -= 1;
+        if (secs <= 0) {
+          resetKiosk();
+        } else {
+          ui.idleModalCountdown.textContent = `Resetting kiosk in ${secs}s to protect your privacy.`;
+        }
+      }, 1000);
+    }
+
+    function scheduleIdleTimer() {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (!isIdleTrackingActive() || !ui.idleModal.hidden) return;
+      idleTimer = setTimeout(openIdleModal, IDLE_TIMEOUT_MS);
+    }
+
+    function recordUserActivity() {
+      if (!ui.idleModal.hidden) return;
+      if (isIdleTrackingActive()) scheduleIdleTimer();
+    }
 
     async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
       const controller = new AbortController();
@@ -177,27 +677,35 @@
     }
 
     function resetKiosk() {
+      clearIdleTimers();
       if (resetTimer) {
         clearInterval(resetTimer);
         resetTimer = null;
       }
       currentJob = {};
       printCode = '';
+      currentPaymentRef = null;
       paymentConfirmed = false;
+      isRequestInFlight = false;
       ui.payButton.textContent = 'Pay and Print';
+      ui.alreadyPaidBanner.hidden = true;
+      ui.proceedBtn.hidden = false;
       ui.retryPrintOptionsBtn.hidden = true;
       ui.retryPrintOptionsBtn.disabled = false;
+      ui.receiptMeta.hidden = true;
+      ui.receiptRefRow.hidden = true;
+      ui.supportContactRow.hidden = true;
       unmountPaymentElement();
       ui.codeInput.value = '';
       ui.copiesInput.value = '1';
       ui.colorSelect.value = 'bw';
       ui.paperSelect.value = 'letter';
       ui.duplexToggle.checked = false;
+      setOptionsLocked(false);
       ui.duplexToggle.disabled = false;
       ui.duplexHint.hidden = true;
-      ui.payButton.disabled = false;
-      ui.proceedBtn.disabled = false;
       ui.fetchJobButton.disabled = false;
+      applyPrinterAvailability();
       ui.optionsContainer.hidden = true;
       ui.paymentContainer.hidden = true;
       ui.doneContainer.hidden = true;
@@ -206,14 +714,46 @@
       ui.codeInput.focus();
     }
 
+    function applyPricingLabels() {
+      const bwLabel = formatCurrencyCents(pricing.bw ?? 25);
+      const colorLabel = formatCurrencyCents(pricing.color ?? 50);
+      const legalMult = pricing.legalMultiplier ?? 1.25;
+      const legalPct = Math.round((legalMult - 1) * 100);
+      const duplexDisc = pricing.duplexDiscount ?? 0.95;
+      const duplexPct = Math.round((1 - duplexDisc) * 100);
+      const minCents = pricing.minChargeCents ?? 50;
+
+      const bwOpt = ui.colorSelect.querySelector('option[value="bw"]');
+      const colorOpt = ui.colorSelect.querySelector('option[value="color"]');
+      const legalOpt = ui.paperSelect.querySelector('option[value="legal"]');
+      if (bwOpt) bwOpt.textContent = `Black & White (${bwLabel}/pg)`;
+      if (colorOpt) colorOpt.textContent = `Color (${colorLabel}/pg)`;
+      if (legalOpt) {
+        legalOpt.textContent = legalPct > 0
+          ? `Legal (8.5x14, +${legalPct}%)`
+          : 'Legal (8.5x14)';
+      }
+      ui.duplexLabel.textContent = duplexPct > 0
+        ? `Double-sided (${duplexPct}% off)`
+        : 'Double-sided (Duplex)';
+      ui.pricingMinHint.textContent = `Minimum charge ${formatCurrencyCents(minCents)} ${formatCurrencyLabel()}`;
+    }
+
     async function loadConfig() {
       attachListeners();
+      renderUploadQr();
+      applyPricingLabels();
+      startPrinterPolling();
       try {
         const r = await fetch('/config');
         if (!r.ok) throw new Error('Could not load kiosk configuration.');
         const j = await r.json();
         mockPayments = Boolean(j.mockPayments);
-        if (j.pricing) pricing = j.pricing;
+        supportContact = j.supportContact || null;
+        if (j.pricing) {
+          pricing = { ...pricing, ...j.pricing };
+          applyPricingLabels();
+        }
         if (!mockPayments) {
           if (!j.publishableKey) {
             return showMessage('Server configuration missing valid Stripe publishable key.', 'error');
@@ -234,14 +774,30 @@
         if (ui.codeInput.value !== digitsOnly) ui.codeInput.value = digitsOnly;
       });
       ui.codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleFetchJob(); });
+
+      ui.codeKeypad.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-key]');
+        if (!btn) return;
+        const key = btn.getAttribute('data-key');
+        const current = ui.codeInput.value.replace(/\D+/g, '');
+        if (key === 'clear') {
+          ui.codeInput.value = '';
+        } else if (key === 'backspace') {
+          ui.codeInput.value = current.slice(0, -1);
+        } else if (/^\d$/.test(key) && current.length < 6) {
+          ui.codeInput.value = current + key;
+        }
+        ui.codeInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+
       ui.cancelJobButton.addEventListener('click', resetKiosk);
       ui.newJobButton.addEventListener('click', resetKiosk);
       ui.backToOptionsButton.addEventListener('click', () => {
         ui.paymentContainer.hidden = true;
         unmountPaymentElement();
-        ui.payButton.disabled = false;
-        ui.proceedBtn.disabled = false;
         ui.optionsContainer.hidden = false;
+        applyPrinterAvailability();
+        scheduleIdleTimer();
         showMessage('', 'clear');
       });
       ui.copiesDec.addEventListener('click', () => {
@@ -258,6 +814,16 @@
       ui.proceedBtn.addEventListener('click', handleProceedPayment);
       ui.retryPrintOptionsBtn.addEventListener('click', handleRetryPrintOnly);
       ui.paymentForm.addEventListener('submit', handlePayAndPrint);
+
+      ui.idleKeepWorkingBtn.addEventListener('click', () => {
+        clearIdleTimers();
+        scheduleIdleTimer();
+      });
+      ui.idleStartOverBtn.addEventListener('click', resetKiosk);
+
+      for (const evtName of ['pointerdown', 'keydown', 'touchstart', 'click', 'change', 'input']) {
+        document.addEventListener(evtName, recordUserActivity, { passive: true });
+      }
     }
 
     function updateTotal() {
@@ -267,16 +833,37 @@
       const paper = ui.paperSelect.value;
       const isDuplex = ui.duplexToggle.checked && numPages > 1;
       const pagePrice = isColor ? (pricing.color ?? 50) : (pricing.bw ?? 25);
+      const legalMult = pricing.legalMultiplier ?? 1.25;
+      const duplexDisc = pricing.duplexDiscount ?? 0.95;
+      const minCents = pricing.minChargeCents ?? 50;
+
       let pricePerCopy = numPages * pagePrice;
-      if (paper === 'legal') pricePerCopy *= (pricing.legalMultiplier ?? 1.25);
-      if (isDuplex) pricePerCopy *= (pricing.duplexDiscount ?? 0.95);
-      const total = Math.max(Math.round(pricePerCopy * copies), 50);
-      ui.totalPrice.textContent = `$${(total / 100).toFixed(2)}`;
+      if (paper === 'legal') pricePerCopy *= legalMult;
+      if (isDuplex) pricePerCopy *= duplexDisc;
+      const rawTotal = Math.round(pricePerCopy * copies);
+      const total = Math.max(rawTotal, minCents);
+
+      ui.totalPrice.textContent = formatCurrencyCents(total);
+
+      const parts = [
+        `${numPages} ${numPages === 1 ? 'pg' : 'pgs'} × ${formatCurrencyCents(pagePrice)}`,
+      ];
+      if (copies > 1) parts.push(`× ${copies} copies`);
+      if (paper === 'legal') parts.push(`× ${legalMult} Legal`);
+      if (isDuplex) {
+        const pctOff = Math.round((1 - duplexDisc) * 100);
+        parts.push(pctOff > 0 ? `(-${pctOff}% duplex)` : '× duplex');
+      }
+      if (rawTotal < minCents) {
+        parts.push(`(min ${formatCurrencyCents(minCents)} applied)`);
+      }
+      ui.pricingBreakdown.textContent = parts.join(' ');
     }
 
     async function handleFetchJob() {
       printCode = ui.codeInput.value.replace(/\D+/g, '').trim();
       if (!/^\d{6}$/.test(printCode)) return showMessage('Enter a valid 6-digit code', 'error');
+      isRequestInFlight = true;
       ui.fetchJobButton.disabled = true;
       showMessage('Fetching job...', 'info');
       try {
@@ -288,6 +875,7 @@
         const j = await resp.json().catch(() => ({}));
         if (!resp.ok) return showMessage(j.error || 'Job not found', 'error');
         currentJob = j;
+        currentPaymentRef = j.paymentReference || null;
         ui.filenameDisplay.textContent = j.originalName || j.filename;
         ui.pagesDisplay.textContent = j.numPages;
 
@@ -300,22 +888,47 @@
           ui.duplexHint.hidden = true;
         }
 
+        if (j.alreadyPaid) {
+          paymentConfirmed = true;
+          setOptionsLocked(true);
+          ui.alreadyPaidText.textContent = currentPaymentRef
+            ? `Payment already received (Ref ${currentPaymentRef}) — tap Retry Print below.`
+            : 'Payment already received — tap Retry Print below.';
+          ui.alreadyPaidBanner.hidden = false;
+          ui.proceedBtn.hidden = true;
+          ui.retryPrintOptionsBtn.hidden = false;
+          ui.retryPrintOptionsBtn.disabled = false;
+        } else {
+          paymentConfirmed = false;
+          setOptionsLocked(false);
+          ui.alreadyPaidBanner.hidden = true;
+          ui.proceedBtn.hidden = false;
+          ui.retryPrintOptionsBtn.hidden = true;
+        }
+
         ui.codeContainer.hidden = true;
         ui.optionsContainer.hidden = false;
         updateTotal();
+        scheduleIdleTimer();
         showMessage('', 'clear');
       } catch (err) {
         showMessage('Network error while looking up code. Please try again.', 'error');
       } finally {
+        isRequestInFlight = false;
         ui.fetchJobButton.disabled = false;
+        applyPrinterAvailability();
       }
     }
 
     async function handleProceedPayment() {
+      if (!printerAvailable) {
+        return showMessage('Cabinet printer is currently unavailable. Please wait until it is ready.', 'error');
+      }
       if (!configReady && !mockPayments) {
         return showMessage('Payment system is not configured. Check server .env keys.', 'error');
       }
-      ui.proceedBtn.disabled = true;
+      isRequestInFlight = true;
+      applyPrinterAvailability();
       showMessage('Creating payment...', 'info');
       try {
         const options = {
@@ -334,9 +947,16 @@
         if (!resp.ok) {
           if (resp.status === 409 && j.alreadyPaid) {
             paymentConfirmed = true;
+            currentPaymentRef = j.paymentReference || currentPaymentRef;
+            setOptionsLocked(true);
+            ui.alreadyPaidText.textContent = currentPaymentRef
+              ? `Payment already received (Ref ${currentPaymentRef}) — tap Retry Print below.`
+              : 'Payment already received — tap Retry Print below.';
+            ui.alreadyPaidBanner.hidden = false;
+            ui.proceedBtn.hidden = true;
             ui.retryPrintOptionsBtn.hidden = false;
           }
-          return showMessage(j.error || 'Failed to create payment', 'error');
+          return showMessage(appendSupportAndRef(j.error || 'Failed to create payment', j.paymentReference, j.supportContact), 'error');
         }
         paymentConfirmed = false;
         ui.payButton.textContent = 'Pay and Print';
@@ -353,14 +973,16 @@
           paymentElementInstance.mount('#payment-element');
         }
 
-        ui.finalAmountDisplay.textContent = `$${(j.finalAmount / 100).toFixed(2)}`;
+        ui.finalAmountDisplay.textContent = `${formatCurrencyCents(j.finalAmount)} ${formatCurrencyLabel()}`;
         ui.optionsContainer.hidden = true;
         ui.paymentContainer.hidden = false;
+        scheduleIdleTimer();
         showMessage('', 'clear');
       } catch (err) {
         showMessage('Network error while creating payment. Please try again.', 'error');
       } finally {
-        ui.proceedBtn.disabled = false;
+        isRequestInFlight = false;
+        applyPrinterAvailability();
       }
     }
 
@@ -372,14 +994,36 @@
         body: JSON.stringify({ printCode }),
       }, 45000);
       const jr = await pr.json().catch(() => ({}));
-      if (!pr.ok) throw new Error(jr.error || 'Print failed');
+      if (!pr.ok) {
+        const err = new Error(appendSupportAndRef(jr.error || 'Print failed', jr.paymentReference, jr.supportContact));
+        err.paymentReference = jr.paymentReference;
+        err.supportContact = jr.supportContact;
+        throw err;
+      }
+
+      clearIdleTimers();
+      const ref = jr.paymentReference || currentPaymentRef;
+      const contact = jr.supportContact || supportContact;
+      if (ref) {
+        ui.receiptRef.textContent = ref;
+        ui.receiptRefRow.hidden = false;
+      } else {
+        ui.receiptRefRow.hidden = true;
+      }
+      if (contact) {
+        ui.supportContactText.textContent = contact;
+        ui.supportContactRow.hidden = false;
+      } else {
+        ui.supportContactRow.hidden = true;
+      }
+      ui.receiptMeta.hidden = !(ref || contact);
 
       ui.optionsContainer.hidden = true;
       ui.paymentContainer.hidden = true;
       ui.doneContainer.hidden = false;
       showMessage('', 'clear');
 
-      let secs = 8;
+      let secs = POST_PRINT_RESET_SECONDS;
       ui.resetCountdown.textContent = `Returning to start screen in ${secs}s...`;
       resetTimer = setInterval(() => {
         secs -= 1;
@@ -392,20 +1036,29 @@
     }
 
     async function handleRetryPrintOnly() {
+      isRequestInFlight = true;
       ui.retryPrintOptionsBtn.disabled = true;
       try {
         await executePrintAndFinish();
       } catch (err) {
         const msg = err?.name === 'AbortError'
-          ? 'Printer request timed out. You were already charged — tap Retry Print again.'
-          : (err.message || 'Print failed. Tap Retry Print to try again.');
+          ? appendSupportAndRef('Printer request timed out. You were already charged — tap Retry Print again.')
+          : (err.message || appendSupportAndRef('Print failed. Tap Retry Print to try again.'));
         showMessage(msg, 'error');
         ui.retryPrintOptionsBtn.disabled = false;
+      } finally {
+        isRequestInFlight = false;
+        applyPrinterAvailability();
+        scheduleIdleTimer();
       }
     }
 
     async function handlePayAndPrint(e) {
       e.preventDefault();
+      if (!printerAvailable && !paymentConfirmed) {
+        return showMessage('Cabinet printer is currently unavailable. You have not been charged.', 'error');
+      }
+      isRequestInFlight = true;
       setLoading(true);
       try {
         if (!mockPayments && !paymentConfirmed) {
@@ -417,10 +1070,14 @@
         await executePrintAndFinish();
       } catch (err) {
         const msg = err?.name === 'AbortError'
-          ? 'Printer request timed out. Tap Retry Print to try again without being charged again.'
-          : (err.message || 'Payment/print failed');
+          ? appendSupportAndRef('Printer request timed out. Tap Retry Print to try again without being charged again.')
+          : (err.message || appendSupportAndRef('Payment/print failed'));
         showMessage(msg, 'error');
         setLoading(false);
+      } finally {
+        isRequestInFlight = false;
+        applyPrinterAvailability();
+        scheduleIdleTimer();
       }
     }
 
@@ -436,7 +1093,7 @@
     }
 
     function setLoading(loading) {
-      ui.payButton.disabled = loading;
+      ui.payButton.disabled = loading || !printerAvailable;
     }
 
     loadConfig();

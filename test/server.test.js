@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
 
@@ -12,8 +13,18 @@ process.env.MOCK_PAYMENTS = 'true';
 process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
 process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
 process.env.LOOKUP_RATE_LIMIT = '100';
+process.env.SUPPORT_CONTACT = 'desk@inkdrop.local';
 
-const { app, calculateAmountCents, sanitizeOriginalName } = require('../server');
+const {
+	app,
+	calculateAmountCents,
+	sanitizeOriginalName,
+	cleanupExpiredJobs,
+	convertImageToPdf,
+	fitImageToPaper,
+	refitPdfForPaper,
+	formatPaymentReference,
+} = require('../server');
 
 let server;
 let baseUrl;
@@ -62,18 +73,66 @@ describe('InkDrop pricing & helpers', () => {
 	it('sanitizes uploaded filenames safely', () => {
 		assert.equal(sanitizeOriginalName('../../evil\r\nname.pdf', 'fallback.pdf'), 'evilname.pdf');
 	});
+
+	it('formats short uppercase payment references from PaymentIntent IDs', () => {
+		assert.equal(formatPaymentReference('pi_3Qabc123_xy9Z'), '23XY9Z');
+		assert.equal(formatPaymentReference('pi_mock_1700000000000_123456'), '123456');
+		assert.equal(formatPaymentReference(''), null);
+	});
+
+	it('auto-orients landscape/portrait images and re-fits image PDFs to Legal paper', async () => {
+		const wideFit = fitImageToPaper(1600, 900, 'letter');
+		assert.equal(wideFit.orientation, 'landscape');
+		assert.equal(wideFit.pageWidth, 792);
+		assert.equal(wideFit.pageHeight, 612);
+
+		const tallFit = fitImageToPaper(800, 1200, 'letter');
+		assert.equal(tallFit.orientation, 'portrait');
+		assert.equal(tallFit.pageWidth, 612);
+		assert.equal(tallFit.pageHeight, 792);
+
+		const widePng = await sharp({
+			create: { width: 400, height: 200, channels: 3, background: { r: 255, g: 107, b: 0 } },
+		}).png().toBuffer();
+		const letterPdf = await convertImageToPdf(widePng, 'letter');
+		const letterDoc = await PDFDocument.load(letterPdf);
+		const letterSize = letterDoc.getPages()[0].getSize();
+		assert.equal(letterSize.width, 792);
+		assert.equal(letterSize.height, 612);
+
+		const legalPdf = await refitPdfForPaper(letterPdf, 'legal');
+		const legalDoc = await PDFDocument.load(legalPdf);
+		const legalSize = legalDoc.getPages()[0].getSize();
+		assert.equal(legalSize.width, 1008);
+		assert.equal(legalSize.height, 612);
+
+		const tallPng = await sharp({
+			create: { width: 200, height: 400, channels: 3, background: { r: 20, g: 120, b: 220 } },
+		}).png().toBuffer();
+		const tallLetterPdf = await convertImageToPdf(tallPng, 'letter');
+		const tallLegalPdf = await refitPdfForPaper(tallLetterPdf, 'legal');
+		const tallLegalDoc = await PDFDocument.load(tallLegalPdf);
+		const tallLegalSize = tallLegalDoc.getPages()[0].getSize();
+		assert.equal(tallLegalSize.width, 612);
+		assert.equal(tallLegalSize.height, 1008);
+	});
 });
 
 describe('InkDrop HTTP endpoints', () => {
-	it('serves /config with mockPayments=true and maxUploadMb', async () => {
+	it('serves /config with mockPayments, maxUploadMb, jobTtlMinutes, supportContact, and pricing metadata', async () => {
 		const r = await fetch(`${baseUrl}/config`);
 		assert.equal(r.status, 200);
 		const j = await r.json();
 		assert.equal(j.mockPayments, true);
 		assert.equal(j.maxUploadMb, 25);
+		assert.equal(j.jobTtlMinutes, 120);
+		assert.equal(j.supportContact, 'desk@inkdrop.local');
+		assert.equal(j.pricing.minChargeCents, 50);
+		assert.equal(j.pricing.minChargeDollars, 0.5);
+		assert.equal(j.pricing.currency, 'cad');
 	});
 
-	it('handles PDF upload without priceQuote, validates copies, and completes mock pay + print', async () => {
+	it('handles PDF upload without priceQuote, validates copies, and completes mock pay + print with receipt ref', async () => {
 		const doc = await PDFDocument.create();
 		doc.addPage([612, 792]);
 		doc.addPage([612, 792]);
@@ -90,7 +149,7 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(upJson.originalName, 'resume-final.pdf');
 		assert.equal('priceQuote' in upJson, false);
 
-		// Lookup shows originalName
+		// Lookup shows originalName, alreadyPaid=false, and ISO expiresAt
 		const details = await fetch(`${baseUrl}/get-job-details`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -100,6 +159,9 @@ describe('InkDrop HTTP endpoints', () => {
 		const dJson = await details.json();
 		assert.equal(dJson.originalName, 'resume-final.pdf');
 		assert.equal(dJson.numPages, 2);
+		assert.equal(dJson.alreadyPaid, false);
+		assert.equal(dJson.paymentReference, null);
+		assert.ok(!Number.isNaN(Date.parse(dJson.expiresAt)));
 
 		// Invalid copies rejected
 		const badCopies = await fetch(`${baseUrl}/create-payment-intent`, {
@@ -126,7 +188,7 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(piJson.mock, true);
 		assert.equal(piJson.finalAmount, 356);
 
-		// Print + secure delete
+		// Print + secure delete + receipt reference & support contact
 		const pr = await fetch(`${baseUrl}/print`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -137,6 +199,8 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(prJson.success, true);
 		assert.equal(prJson.printOptions.copies, 3);
 		assert.equal(prJson.printOptions.duplex, 'DuplexNoTumble');
+		assert.match(prJson.paymentReference, /^[A-Z0-9]{6}$/);
+		assert.equal(prJson.supportContact, 'desk@inkdrop.local');
 
 		// Job should be deleted after print
 		const afterPrint = await fetch(`${baseUrl}/get-job-details`, {
@@ -147,9 +211,9 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(afterPrint.status, 404);
 	});
 
-	it('accepts PNG image upload and converts it to a 1-page PDF', async () => {
+	it('accepts PNG image upload, converts it to a 1-page PDF, and prints on Legal paper', async () => {
 		const pngBuf = await sharp({
-			create: { width: 100, height: 100, channels: 3, background: { r: 255, g: 107, b: 0 } },
+			create: { width: 200, height: 100, channels: 3, background: { r: 255, g: 107, b: 0 } },
 		}).png().toBuffer();
 
 		const form = new FormData();
@@ -161,6 +225,134 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(upJson.numPages, 1);
 		assert.equal(upJson.isImage, true);
 		assert.equal(upJson.originalName, 'photo.png');
+
+		const pi = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode, copies: 1, isColor: true, paperSize: 'legal', isDuplex: false }),
+		});
+		assert.equal(pi.status, 200);
+
+		const pr = await fetch(`${baseUrl}/print`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: upJson.printCode }),
+		});
+		assert.equal(pr.status, 200);
+		const prJson = await pr.json();
+		assert.equal(prJson.printOptions.paperSize, 'Legal');
+	});
+
+	it('protects paid unprinted jobs from normal TTL cleanup while purging unpaid and >24h paid jobs', () => {
+		const codesFile = process.env.INKDROP_CODES_FILE;
+		const uploadsDir = process.env.INKDROP_UPLOADS_DIR;
+		const now = Date.now();
+		const threeHoursAgo = now - 3 * 60 * 60 * 1000;
+		const thirtyHoursAgo = now - 30 * 60 * 60 * 1000;
+
+		const files = {
+			unpaidExpired: path.join(uploadsDir, 'unpaid-expired.pdf'),
+			paidProtected: path.join(uploadsDir, 'paid-protected.pdf'),
+			paidTooOld: path.join(uploadsDir, 'paid-too-old.pdf'),
+		};
+		for (const fp of Object.values(files)) fs.writeFileSync(fp, '%PDF-1.4\n%%EOF');
+
+		const existing = fs.existsSync(codesFile) ? JSON.parse(fs.readFileSync(codesFile, 'utf8') || '{}') : {};
+		existing['900001'] = { filename: 'unpaid-expired.pdf', originalName: 'u.pdf', numPages: 1, createdAt: threeHoursAgo };
+		existing['900002'] = {
+			filename: 'paid-protected.pdf',
+			originalName: 'p.pdf',
+			numPages: 1,
+			createdAt: threeHoursAgo,
+			paid: true,
+			paidAt: threeHoursAgo,
+			paymentIntentId: 'pi_test_ABC123',
+			paymentReference: 'ABC123',
+		};
+		existing['900003'] = {
+			filename: 'paid-too-old.pdf',
+			originalName: 'old.pdf',
+			numPages: 1,
+			createdAt: thirtyHoursAgo,
+			paid: true,
+			paidAt: thirtyHoursAgo,
+			paymentIntentId: 'pi_test_OLD999',
+			paymentReference: 'OLD999',
+		};
+		fs.writeFileSync(codesFile, JSON.stringify(existing, null, 2));
+
+		cleanupExpiredJobs();
+
+		const after = JSON.parse(fs.readFileSync(codesFile, 'utf8'));
+		assert.equal('900001' in after, false, 'Unpaid expired job should be removed');
+		assert.equal(fs.existsSync(files.unpaidExpired), false);
+
+		assert.equal('900002' in after, true, 'Paid unprinted job within 24h must be preserved');
+		assert.equal(after['900002'].expiredUnprinted, true);
+		assert.equal(fs.existsSync(files.paidProtected), true);
+
+		assert.equal('900003' in after, false, 'Paid job older than 24h retention should be purged');
+		assert.equal(fs.existsSync(files.paidTooOld), false);
+
+		// Clean up test entry
+		delete after['900002'];
+		fs.writeFileSync(codesFile, JSON.stringify(after, null, 2));
+		if (fs.existsSync(files.paidProtected)) fs.unlinkSync(files.paidProtected);
+	});
+
+	it('surfaces alreadyPaid and paymentReference on /get-job-details and blocks double payment with 409', async () => {
+		const codesFile = process.env.INKDROP_CODES_FILE;
+		const uploadsDir = process.env.INKDROP_UPLOADS_DIR;
+		const fp = path.join(uploadsDir, 'already-paid-retry.pdf');
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		fs.writeFileSync(fp, await doc.save());
+
+		const existing = fs.existsSync(codesFile) ? JSON.parse(fs.readFileSync(codesFile, 'utf8') || '{}') : {};
+		existing['888777'] = {
+			filename: 'already-paid-retry.pdf',
+			originalName: 'boarding-pass.pdf',
+			numPages: 1,
+			createdAt: Date.now(),
+			paid: true,
+			paidAt: Date.now(),
+			paymentIntentId: 'pi_mock_1700000000000_888777',
+			paymentReference: '888777',
+			printOptions: { copies: '1', isColor: 'false', paperSize: 'letter', isDuplex: 'false' },
+		};
+		fs.writeFileSync(codesFile, JSON.stringify(existing, null, 2));
+
+		const details = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: '888777' }),
+		});
+		assert.equal(details.status, 200);
+		const dJson = await details.json();
+		assert.equal(dJson.alreadyPaid, true);
+		assert.equal(dJson.paymentReference, '888777');
+
+		const dupPay = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: '888777', copies: 1, isColor: false, paperSize: 'letter', isDuplex: false }),
+		});
+		assert.equal(dupPay.status, 409);
+		const dupJson = await dupPay.json();
+		assert.equal(dupJson.alreadyPaid, true);
+		assert.equal(dupJson.paymentReference, '888777');
+		assert.equal(dupJson.supportContact, 'desk@inkdrop.local');
+
+		// Retry /print succeeds and cleans up
+		const retry = await fetch(`${baseUrl}/print`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: '888777' }),
+		});
+		assert.equal(retry.status, 200);
+		const retryJson = await retry.json();
+		assert.equal(retryJson.success, true);
+		assert.equal(retryJson.paymentReference, '888777');
 	});
 
 	it('treats string "false" booleans as false and rejects concurrent duplicate /print calls', async () => {
@@ -254,7 +446,6 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		TAG_KEYWORD,
 		TAG_INTEGER,
 		encodeAttr,
-		buildIppRequest,
 		parseIppResponse,
 		buildPjlJob,
 		checkPrinterReady,
@@ -356,6 +547,42 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 			assert.doesNotMatch(content, /<script[^>]+src=["']https?:\/\//i, `${file} must not statically load external scripts`);
 			assert.doesNotMatch(content, /<link[^>]+href=["']https?:\/\//i, `${file} must not load external stylesheets`);
 		}
+	});
+
+	it('parses inline scripts in index.html & kiosk.html and renders offline SVG QR codes cleanly', () => {
+		const publicDir = path.join(__dirname, '..', 'public');
+		const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+		const kioskHtml = fs.readFileSync(path.join(publicDir, 'kiosk.html'), 'utf8');
+
+		const indexScript = indexHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
+		const kioskScript = kioskHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+		// Syntax check both inline scripts
+		new vm.Script(indexScript, { filename: 'public/index.html' });
+		new vm.Script(kioskScript, { filename: 'public/kiosk.html' });
+
+		// Verify key P0/P1 DOM hooks exist
+		for (const id of ['printer-status-pill', 'copy-code-button', 'expiry-hint']) {
+			assert.match(indexHtml, new RegExp(`id=["']${id}["']`));
+		}
+		for (const id of ['printer-status-banner', 'code-keypad', 'upload-qr-container', 'idle-modal', 'already-paid-banner', 'pricing-breakdown', 'receipt-ref', 'support-contact']) {
+			assert.match(kioskHtml, new RegExp(`id=["']${id}["']`));
+		}
+
+		// Extract and execute the pure-JS QR encoder from kiosk.html
+		const qrBlockMatch = kioskScript.match(/const QR = \(\(\) => \{[\s\S]*?return \{ renderSvg \};\s*\}\)\(\);/);
+		assert.ok(qrBlockMatch, 'QR encoder block should exist in kiosk.html');
+		const qrCtx = vm.createContext({ TextEncoder, Uint8Array, Int8Array, Array, Math, Infinity });
+		const QR = vm.runInContext(`${qrBlockMatch[0]}; QR;`, qrCtx);
+
+		const lanSvg = QR.renderSvg('http://192.168.1.50:3000/');
+		assert.ok(lanSvg && lanSvg.startsWith('<svg ') && lanSvg.includes('<path d="M'), 'LAN URL should render a valid QR SVG');
+
+		const httpsSvg = QR.renderSvg('https://print.inkdrop-kiosk.example.com/');
+		assert.ok(httpsSvg && httpsSvg.startsWith('<svg '), 'HTTPS URL should render a valid QR SVG');
+
+		const tooLong = QR.renderSvg('https://example.com/' + 'a'.repeat(90));
+		assert.equal(tooLong, null, 'URLs exceeding V4 EC-L byte capacity should return null for text fallback');
 	});
 
 	it('marks printer not ready on offline-report reason or missing application/pdf support', async () => {

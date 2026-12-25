@@ -8,9 +8,17 @@
 </head>
 <body class="theme-light">
     <div id="upload-container" class="card card-upload stack-lg">
-        <div class="text-center">
-            <h1 class="brand-title">InkDrop</h1>
-            <p class="brand-subtitle">Your Printer, Anywhere.</p>
+        <div class="text-center stack-sm">
+            <div>
+                <h1 class="brand-title">InkDrop</h1>
+                <p class="brand-subtitle">Your Printer, Anywhere.</p>
+            </div>
+            <div>
+                <span id="printer-status-pill" class="status-pill status-warn" role="status" aria-live="polite">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <span id="printer-status-text">Checking printer status...</span>
+                </span>
+            </div>
         </div>
         <p class="text-center body-md">Upload a PDF or photo to get a secure 6-digit print code.</p>
 
@@ -40,10 +48,17 @@
         <h2 class="success-title">Upload Successful!</h2>
         <p class="body-md">Take this code to the kiosk to customize and print your document:</p>
         <div id="print-code" class="code-display"></div>
+        <div class="row-justify-center">
+            <button type="button" id="copy-code-button" class="btn btn-secondary">
+                Copy Code
+            </button>
+            <span id="copy-feedback" class="hint message-success" role="status" aria-live="polite"></span>
+        </div>
         <p class="body-sm break-words">
             <span id="uploaded-filename" class="font-semibold text-dark"></span>
             &middot; Pages detected: <span id="pages-count" class="font-semibold text-dark"></span>
         </p>
+        <p id="expiry-hint" class="hint font-semibold"></p>
         <p class="hint">You'll choose copies, color, paper size, and pay at the kiosk.</p>
         <button type="button" id="upload-another-button" class="btn btn-soft">
             Upload Another File
@@ -58,11 +73,136 @@
         const uploadContainer = document.getElementById('upload-container');
         const resultContainer = document.getElementById('result-container');
         const printCodeDisplay = document.getElementById('print-code');
+        const copyCodeButton = document.getElementById('copy-code-button');
+        const copyFeedback = document.getElementById('copy-feedback');
+        const expiryHint = document.getElementById('expiry-hint');
         const pagesCountDisplay = document.getElementById('pages-count');
         const uploadedFilenameDisplay = document.getElementById('uploaded-filename');
         const uploadAnotherButton = document.getElementById('upload-another-button');
         const maxSizeHint = document.getElementById('max-size-hint');
+        const printerStatusPill = document.getElementById('printer-status-pill');
+        const printerStatusText = document.getElementById('printer-status-text');
+
         let maxUploadMb = 25;
+        let jobTtlMinutes = 120;
+        let expiryTimer = null;
+        let copyFeedbackTimer = null;
+        let printerPollTimer = null;
+
+        function setPrinterPill(kind, text) {
+            printerStatusPill.className = `status-pill ${kind}`;
+            printerStatusText.textContent = text;
+        }
+
+        async function pollPrinterStatus() {
+            if (document.hidden) return;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
+            try {
+                const resp = await fetch('/printer/status', { signal: controller.signal });
+                const data = await resp.json().catch(() => ({}));
+                if (resp.ok && data.ready) {
+                    const modeLabel = data.mode === 'simulate' ? 'Printer Ready (Demo Mode)' : 'Printer Online & Ready';
+                    setPrinterPill('status-ok', modeLabel);
+                } else {
+                    const reason = Array.isArray(data.fatalReasons) && data.fatalReasons.length > 0
+                        ? data.fatalReasons.join(', ')
+                        : (data.error || 'Needs attention');
+                    setPrinterPill('status-err', `Printer Unavailable (${reason})`);
+                }
+            } catch (_) {
+                setPrinterPill('status-warn', 'Printer status unknown — check at kiosk');
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function startPrinterPolling() {
+            if (printerPollTimer) clearInterval(printerPollTimer);
+            pollPrinterStatus();
+            printerPollTimer = setInterval(pollPrinterStatus, 30000);
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                pollPrinterStatus();
+            }
+        });
+
+        function clearExpiryCountdown() {
+            if (expiryTimer) {
+                clearInterval(expiryTimer);
+                expiryTimer = null;
+            }
+            expiryHint.textContent = '';
+        }
+
+        function formatRemaining(ms) {
+            const totalSec = Math.max(0, Math.floor(ms / 1000));
+            const hrs = Math.floor(totalSec / 3600);
+            const mins = Math.floor((totalSec % 3600) / 60);
+            const secs = totalSec % 60;
+            if (hrs > 0) {
+                return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+            }
+            return `${mins}m ${String(secs).padStart(2, '0')}s`;
+        }
+
+        function startExpiryCountdown(ttlMinutes) {
+            clearExpiryCountdown();
+            const expiresAtMs = Date.now() + Math.max(1, ttlMinutes) * 60 * 1000;
+            const render = () => {
+                const remaining = expiresAtMs - Date.now();
+                if (remaining <= 0) {
+                    expiryHint.textContent = 'This print code has expired. Please upload your file again.';
+                    clearInterval(expiryTimer);
+                    expiryTimer = null;
+                    return;
+                }
+                expiryHint.textContent = `Code expires in ${formatRemaining(remaining)}`;
+            };
+            render();
+            expiryTimer = setInterval(render, 1000);
+        }
+
+        async function copyTextWithFallback(text) {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    return true;
+                } catch (_) {
+                    // Fall back to execCommand for non-HTTPS LAN origins
+                }
+            }
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, text.length);
+            let copied = false;
+            try {
+                copied = document.execCommand('copy');
+            } catch (_) {
+                copied = false;
+            }
+            ta.remove();
+            return copied;
+        }
+
+        copyCodeButton.addEventListener('click', async () => {
+            const code = printCodeDisplay.textContent.trim();
+            if (!code) return;
+            const ok = await copyTextWithFallback(code);
+            if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
+            copyFeedback.textContent = ok ? 'Copied!' : 'Select code to copy';
+            copyFeedbackTimer = setTimeout(() => {
+                copyFeedback.textContent = '';
+            }, 2500);
+        });
 
         fetch('/config')
             .then((r) => r.ok ? r.json() : null)
@@ -71,10 +211,17 @@
                     maxUploadMb = cfg.maxUploadMb;
                     maxSizeHint.textContent = `(max ${maxUploadMb} MB)`;
                 }
+                if (cfg && Number.isFinite(cfg.jobTtlMinutes) && cfg.jobTtlMinutes > 0) {
+                    jobTtlMinutes = cfg.jobTtlMinutes;
+                }
             })
             .catch(() => {});
 
+        startPrinterPolling();
+
         uploadAnotherButton.addEventListener('click', () => {
+            clearExpiryCountdown();
+            copyFeedback.textContent = '';
             uploadForm.reset();
             messageArea.textContent = '';
             messageArea.className = 'message';
@@ -125,6 +272,8 @@
                 printCodeDisplay.textContent = result.printCode;
                 uploadedFilenameDisplay.textContent = result.originalName || file.name;
                 pagesCountDisplay.textContent = result.numPages ?? '—';
+                copyFeedback.textContent = '';
+                startExpiryCountdown(jobTtlMinutes);
 
                 uploadContainer.hidden = true;
                 resultContainer.hidden = false;
