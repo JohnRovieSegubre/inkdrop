@@ -622,3 +622,142 @@ button, input, select, textarea {
   color: var(--color-text-muted);
   text-align: center;
 }
+
+/* --- Sprint 2: Pricing Preview, Itemized Receipt & Printable QR Placard --- */
+.pricing-preview {
+  background: var(--color-surface-muted, #f8fafc);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 12px;
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.pricing-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.est-total {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--color-accent, #2563eb);
+}
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.preview-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--color-text-muted, #475569);
+}
+.preview-input {
+  width: 100%;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--color-border, #cbd5e1);
+  border-radius: 8px;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #0f172a);
+  font-size: 0.9rem;
+}
+.preview-check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+  color: var(--color-text-muted, #475569);
+}
+.placard-link {
+  display: inline-block;
+  margin-left: 0.35rem;
+  color: var(--color-accent, #2563eb);
+  text-decoration: underline;
+}
+.receipt-card {
+  max-width: 440px;
+}
+.receipt-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  border-top: 1px solid var(--color-border, #e2e8f0);
+  border-bottom: 1px solid var(--color-border, #e2e8f0);
+  padding: 0.8rem 0;
+}
+.receipt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.9rem;
+}
+.receipt-total {
+  border-top: 1px dashed var(--color-border, #cbd5e1);
+  margin-top: 0.3rem;
+  padding-top: 0.45rem;
+  font-size: 1rem;
+}
+.placard-sheet {
+  max-width: 680px;
+  margin: 0 auto;
+  text-align: center;
+}
+.placard-qr-wrap {
+  width: 220px;
+  height: 220px;
+  margin: 0 auto;
+  padding: 10px;
+  background: #ffffff;
+  border: 2px solid var(--color-border, #cbd5e1);
+  border-radius: 14px;
+}
+.placard-qr-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.placard-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  text-align: left;
+}
+.placard-step {
+  background: var(--color-surface-muted, #f8fafc);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 10px;
+  padding: 0.75rem;
+  font-size: 0.88rem;
+}
+.placard-rates {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+.placard-rates th,
+.placard-rates td {
+  border-bottom: 1px solid var(--color-border, #e2e8f0);
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+}
+.placard-rates th:last-child,
+.placard-rates td:last-child {
+  text-align: right;
+}
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body.theme-light {
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+  .card {
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+}

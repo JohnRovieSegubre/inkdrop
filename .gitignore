@@ -6,3 +6,5 @@ secure_prints/
 print_codes.json
 *.log
 .DS_Store
+
+receipts.jsonl
