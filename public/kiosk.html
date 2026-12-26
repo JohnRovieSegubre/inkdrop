@@ -95,8 +95,8 @@
       <div id="pricing-breakdown" class="pricing-breakdown"></div>
 
       <div class="text-center">
-        <div>Total: <span id="total-price-display" class="total-amount">$0.50</span></div>
-        <p id="pricing-min-hint" class="hint hint-muted">Minimum charge $0.50 CAD</p>
+        <div>Total: <span id="total-price-display" class="total-amount">$1.14</span></div>
+        <p id="pricing-min-hint" class="hint hint-muted">Minimum charge $1.09 CAD + GST</p>
       </div>
 
       <button id="proceed-to-payment-button" type="button" class="btn btn-green btn-full btn-lg">Proceed to Payment</button>
@@ -122,7 +122,13 @@
         <p id="receipt-ref-row" hidden>Receipt Reference: <span id="receipt-ref" class="receipt-code"></span></p>
         <p id="support-contact-row" class="hint" hidden>Need help? <span id="support-contact" class="font-semibold text-dark"></span></p>
       </div>
+      <div id="receipt-qr-card" class="receipt-qr-card" hidden>
+        <p class="font-semibold text-dark body-sm">Scan or open your itemized GST/HST receipt</p>
+        <div id="receipt-qr-container" class="receipt-qr-box" aria-label="Itemized receipt QR code"></div>
+        <a id="receipt-link" href="#" target="_blank" rel="noopener" class="btn btn-secondary receipt-link-btn">View / Print Itemized Receipt</a>
+      </div>
       <button id="new-job-button" type="button" class="btn btn-primary btn-full btn-lg">Done / Start New Print Job</button>
+      <button id="pause-reset-button" type="button" class="btn btn-secondary btn-full">Need more time (Pause timer)</button>
       <p id="reset-countdown" class="hint hint-muted"></p>
     </div>
 
@@ -156,12 +162,17 @@
     let supportContact = null;
     let currentPaymentRef = null;
     let pricing = {
+      firstPageBw: 109,
+      firstPageColor: 129,
       bw: 25,
       color: 50,
       legalMultiplier: 1.25,
       duplexDiscount: 0.95,
-      minChargeCents: 50,
+      minChargeCents: 109,
       currency: 'cad',
+      taxRateBps: 500,
+      taxLabel: 'GST',
+      taxInclusive: false,
     };
     let currentJob = {};
     let printCode = '';
@@ -208,6 +219,10 @@
       receiptMeta: document.getElementById('receipt-meta'),
       receiptRefRow: document.getElementById('receipt-ref-row'),
       receiptRef: document.getElementById('receipt-ref'),
+      receiptQrCard: document.getElementById('receipt-qr-card'),
+      receiptQrContainer: document.getElementById('receipt-qr-container'),
+      receiptLink: document.getElementById('receipt-link'),
+      pauseResetBtn: document.getElementById('pause-reset-button'),
       supportContactRow: document.getElementById('support-contact-row'),
       supportContactText: document.getElementById('support-contact'),
       resetCountdown: document.getElementById('reset-countdown'),
@@ -708,6 +723,11 @@
       applyPrinterAvailability();
       ui.optionsContainer.hidden = true;
       ui.paymentContainer.hidden = true;
+      ui.receiptQrCard.hidden = true;
+      ui.receiptQrContainer.innerHTML = '';
+      ui.receiptLink.href = '#';
+      ui.pauseResetBtn.hidden = false;
+      ui.pauseResetBtn.disabled = false;
       ui.doneContainer.hidden = true;
       ui.codeContainer.hidden = false;
       showMessage('', 'clear');
@@ -715,19 +735,24 @@
     }
 
     function applyPricingLabels() {
+      const firstBwLabel = formatCurrencyCents(pricing.firstPageBw ?? 109);
+      const firstColorLabel = formatCurrencyCents(pricing.firstPageColor ?? 129);
       const bwLabel = formatCurrencyCents(pricing.bw ?? 25);
       const colorLabel = formatCurrencyCents(pricing.color ?? 50);
       const legalMult = pricing.legalMultiplier ?? 1.25;
       const legalPct = Math.round((legalMult - 1) * 100);
       const duplexDisc = pricing.duplexDiscount ?? 0.95;
       const duplexPct = Math.round((1 - duplexDisc) * 100);
-      const minCents = pricing.minChargeCents ?? 50;
+      const minCents = pricing.minChargeCents ?? 109;
+      const rateBps = Number(pricing.taxRateBps ?? 500);
+      const taxLabel = pricing.taxLabel || 'GST';
+      const ratePct = (rateBps / 100).toFixed(2).replace(/\.00$/, '');
 
       const bwOpt = ui.colorSelect.querySelector('option[value="bw"]');
       const colorOpt = ui.colorSelect.querySelector('option[value="color"]');
       const legalOpt = ui.paperSelect.querySelector('option[value="legal"]');
-      if (bwOpt) bwOpt.textContent = `Black & White (${bwLabel}/pg)`;
-      if (colorOpt) colorOpt.textContent = `Color (${colorLabel}/pg)`;
+      if (bwOpt) bwOpt.textContent = `Black & White (${firstBwLabel} 1st pg, ${bwLabel}/extra)`;
+      if (colorOpt) colorOpt.textContent = `Color (${firstColorLabel} 1st pg, ${colorLabel}/extra)`;
       if (legalOpt) {
         legalOpt.textContent = legalPct > 0
           ? `Legal (8.5x14, +${legalPct}%)`
@@ -736,7 +761,10 @@
       ui.duplexLabel.textContent = duplexPct > 0
         ? `Double-sided (${duplexPct}% off)`
         : 'Double-sided (Duplex)';
-      ui.pricingMinHint.textContent = `Minimum charge ${formatCurrencyCents(minCents)} ${formatCurrencyLabel()}`;
+      const taxHint = rateBps > 0
+        ? (pricing.taxInclusive ? `incl. ${ratePct}% ${taxLabel}` : `+ ${ratePct}% ${taxLabel}`)
+        : '';
+      ui.pricingMinHint.textContent = `Minimum charge ${formatCurrencyCents(minCents)} ${formatCurrencyLabel()}${taxHint ? ` (${taxHint})` : ''}`;
     }
 
     async function loadConfig() {
@@ -792,6 +820,14 @@
 
       ui.cancelJobButton.addEventListener('click', resetKiosk);
       ui.newJobButton.addEventListener('click', resetKiosk);
+      ui.pauseResetBtn.addEventListener('click', () => {
+        if (resetTimer) {
+          clearInterval(resetTimer);
+          resetTimer = null;
+        }
+        ui.resetCountdown.textContent = 'Auto-reset paused — tap Done when finished.';
+        ui.pauseResetBtn.hidden = true;
+      });
       ui.backToOptionsButton.addEventListener('click', () => {
         ui.paymentContainer.hidden = true;
         unmountPaymentElement();
@@ -827,26 +863,44 @@
     }
 
     function updateTotal() {
-      const numPages = Number(currentJob.numPages) || 0;
+      const numPages = Math.max(1, Number(currentJob.numPages) || 1);
       const copies = parseInt(ui.copiesInput.value, 10) || 1;
       const isColor = ui.colorSelect.value === 'color';
       const paper = ui.paperSelect.value;
       const isDuplex = ui.duplexToggle.checked && numPages > 1;
-      const pagePrice = isColor ? (pricing.color ?? 50) : (pricing.bw ?? 25);
-      const legalMult = pricing.legalMultiplier ?? 1.25;
-      const duplexDisc = pricing.duplexDiscount ?? 0.95;
-      const minCents = pricing.minChargeCents ?? 50;
+      const firstPage = isColor ? Number(pricing.firstPageColor ?? 129) : Number(pricing.firstPageBw ?? 109);
+      const extraPage = isColor ? Number(pricing.color ?? 50) : Number(pricing.bw ?? 25);
+      const legalMult = Number(pricing.legalMultiplier ?? 1.25);
+      const duplexDisc = Number(pricing.duplexDiscount ?? 0.95);
+      const minCents = Number(pricing.minChargeCents ?? 109);
 
-      let pricePerCopy = numPages * pagePrice;
+      let pricePerCopy = firstPage + Math.max(0, numPages - 1) * extraPage;
       if (paper === 'legal') pricePerCopy *= legalMult;
       if (isDuplex) pricePerCopy *= duplexDisc;
-      const rawTotal = Math.round(pricePerCopy * copies);
-      const total = Math.max(rawTotal, minCents);
+      const baseCents = Math.max(Math.round(pricePerCopy * copies), minCents);
 
-      ui.totalPrice.textContent = formatCurrencyCents(total);
+      const rateBps = Number(pricing.taxRateBps ?? 500);
+      const taxLabel = pricing.taxLabel || 'GST';
+      let subtotalCents = baseCents;
+      let taxCents = 0;
+      let totalCents = baseCents;
+      if (rateBps > 0) {
+        if (pricing.taxInclusive) {
+          taxCents = Math.round((totalCents * rateBps) / (10000 + rateBps));
+          subtotalCents = totalCents - taxCents;
+        } else {
+          taxCents = Math.round((subtotalCents * rateBps) / 10000);
+          totalCents = subtotalCents + taxCents;
+        }
+      }
 
+      ui.totalPrice.textContent = `${formatCurrencyCents(totalCents)} ${formatCurrencyLabel()}`;
+
+      const ratePct = (rateBps / 100).toFixed(2).replace(/\.00$/, '');
       const parts = [
-        `${numPages} ${numPages === 1 ? 'pg' : 'pgs'} × ${formatCurrencyCents(pagePrice)}`,
+        numPages > 1
+          ? `1st pg ${formatCurrencyCents(firstPage)} + ${numPages - 1} × ${formatCurrencyCents(extraPage)}`
+          : `1 pg ${formatCurrencyCents(firstPage)}`,
       ];
       if (copies > 1) parts.push(`× ${copies} copies`);
       if (paper === 'legal') parts.push(`× ${legalMult} Legal`);
@@ -854,9 +908,7 @@
         const pctOff = Math.round((1 - duplexDisc) * 100);
         parts.push(pctOff > 0 ? `(-${pctOff}% duplex)` : '× duplex');
       }
-      if (rawTotal < minCents) {
-        parts.push(`(min ${formatCurrencyCents(minCents)} applied)`);
-      }
+      parts.push(`| Subtotal ${formatCurrencyCents(subtotalCents)} + ${taxLabel} (${ratePct}%) ${formatCurrencyCents(taxCents)}`);
       ui.pricingBreakdown.textContent = parts.join(' ');
     }
 
@@ -886,6 +938,22 @@
         } else {
           ui.duplexToggle.disabled = false;
           ui.duplexHint.hidden = true;
+        }
+
+        if (!j.alreadyPaid && j.preferredOptions) {
+          const pref = j.preferredOptions;
+          if (Number.isInteger(pref.copies) && pref.copies >= 1 && pref.copies <= 99) {
+            ui.copiesInput.value = String(pref.copies);
+          }
+          if (typeof pref.isColor === 'boolean') {
+            ui.colorSelect.value = pref.isColor ? 'color' : 'bw';
+          }
+          if (pref.paperSize === 'legal' || pref.paperSize === 'letter') {
+            ui.paperSelect.value = pref.paperSize;
+          }
+          if (typeof pref.isDuplex === 'boolean') {
+            ui.duplexToggle.checked = pref.isDuplex && j.numPages > 1;
+          }
         }
 
         if (j.alreadyPaid) {
@@ -996,6 +1064,8 @@
       const jr = await pr.json().catch(() => ({}));
       if (!pr.ok) {
         const err = new Error(appendSupportAndRef(jr.error || 'Print failed', jr.paymentReference, jr.supportContact));
+        err.status = pr.status;
+        err.paymentVoided = Boolean(jr.paymentVoided);
         err.paymentReference = jr.paymentReference;
         err.supportContact = jr.supportContact;
         throw err;
@@ -1017,6 +1087,23 @@
         ui.supportContactRow.hidden = true;
       }
       ui.receiptMeta.hidden = !(ref || contact);
+
+      if (jr.receiptUrl) {
+        const fullReceiptUrl = new URL(jr.receiptUrl, window.location.origin).toString();
+        ui.receiptLink.href = jr.receiptUrl;
+        const qrSvg = QR.renderSvg(fullReceiptUrl);
+        if (qrSvg) {
+          ui.receiptQrContainer.innerHTML = qrSvg;
+          ui.receiptQrContainer.hidden = false;
+        } else {
+          ui.receiptQrContainer.innerHTML = '';
+          ui.receiptQrContainer.hidden = true;
+        }
+        ui.receiptQrCard.hidden = false;
+      } else {
+        ui.receiptQrCard.hidden = true;
+      }
+      ui.pauseResetBtn.hidden = false;
 
       ui.optionsContainer.hidden = true;
       ui.paymentContainer.hidden = true;
@@ -1041,6 +1128,15 @@
       try {
         await executePrintAndFinish();
       } catch (err) {
+        const voided = Boolean(err?.paymentVoided) || (err?.status === 400 && /payment not successful/i.test(String(err?.message || '')));
+        if (voided) {
+          paymentConfirmed = false;
+          setOptionsLocked(false);
+          ui.alreadyPaidBanner.hidden = true;
+          ui.retryPrintOptionsBtn.hidden = true;
+          ui.proceedBtn.hidden = false;
+          ui.payButton.textContent = 'Pay and Print';
+        }
         const msg = err?.name === 'AbortError'
           ? appendSupportAndRef('Printer request timed out. You were already charged — tap Retry Print again.')
           : (err.message || appendSupportAndRef('Print failed. Tap Retry Print to try again.'));
@@ -1069,6 +1165,18 @@
         }
         await executePrintAndFinish();
       } catch (err) {
+        const voided = Boolean(err?.paymentVoided) || (err?.status === 400 && /payment not successful/i.test(String(err?.message || '')));
+        if (voided) {
+          paymentConfirmed = false;
+          ui.payButton.textContent = 'Pay and Print';
+          unmountPaymentElement();
+          ui.paymentContainer.hidden = true;
+          ui.optionsContainer.hidden = false;
+          setOptionsLocked(false);
+          ui.alreadyPaidBanner.hidden = true;
+          ui.retryPrintOptionsBtn.hidden = true;
+          ui.proceedBtn.hidden = false;
+        }
         const msg = err?.name === 'AbortError'
           ? appendSupportAndRef('Printer request timed out. Tap Retry Print to try again without being charged again.')
           : (err.message || appendSupportAndRef('Payment/print failed'));
