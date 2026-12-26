@@ -23,6 +23,8 @@ const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
 const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
+const { createStore } = require('./db');
+const { collectTelemetry, createHeartbeatDispatcher } = require('./telemetry');
 
 const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
 function hasRealStripeSecretKey() {
@@ -82,6 +84,49 @@ const COGS_PER_PAGE_BW_CENTS = parsePositiveInt(process.env.COGS_PER_PAGE_BW_CEN
 const COGS_PER_PAGE_COLOR_CENTS = parsePositiveInt(process.env.COGS_PER_PAGE_COLOR_CENTS, 14);
 const CRA_THRESHOLD_CENTS = 3000000; // CA$30,000 rolling 4-quarter small-supplier threshold
 const ROLLING_4Q_MS = 365 * 24 * 60 * 60 * 1000;
+const HEARTBEAT_WEBHOOK_URL = String(process.env.HEARTBEAT_WEBHOOK_URL || '').trim();
+const HEARTBEAT_WEBHOOK_SECRET = String(process.env.HEARTBEAT_WEBHOOK_SECRET || '').trim();
+const HEARTBEAT_INTERVAL_SEC = Math.max(30, parsePositiveInt(process.env.HEARTBEAT_INTERVAL_SECONDS, 300) || 300);
+const HEARTBEAT_DEBOUNCE_SEC = Math.max(0, parsePositiveInt(process.env.HEARTBEAT_DEBOUNCE_SECONDS, 900));
+const HEARTBEAT_LOW_TONER_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_TONER_PCT, 15));
+const HEARTBEAT_LOW_DISK_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_DISK_PCT, 10));
+
+function parsePromoVouchers(raw) {
+	const map = new Map();
+	const text = String(raw || '').trim();
+	if (!text) return map;
+	if (text.startsWith('{')) {
+		try {
+			const obj = JSON.parse(text);
+			for (const [k, v] of Object.entries(obj)) {
+				const code = String(k || '').trim().toUpperCase();
+				if (!/^[A-Z0-9_-]{3,32}$/.test(code)) continue;
+				if (v && typeof v === 'object') {
+					if (v.type === 'percent' && Number(v.pct) > 0) map.set(code, { code, type: 'percent', value: Math.min(100, Number(v.pct)) });
+					else if (v.type === 'fixed' && Number(v.cents) > 0) map.set(code, { code, type: 'fixed', value: Math.round(Number(v.cents)) });
+				}
+			}
+			return map;
+		} catch (_) { return map; }
+	}
+	for (const pair of text.split(',')) {
+		const [rawCode, rawVal] = pair.split(':').map((s) => String(s || '').trim());
+		const code = rawCode.toUpperCase();
+		if (!/^[A-Z0-9_-]{3,32}$/.test(code) || !rawVal) continue;
+		if (rawVal.endsWith('%')) {
+			const pct = parseFloat(rawVal.slice(0, -1));
+			if (Number.isFinite(pct) && pct > 0) map.set(code, { code, type: 'percent', value: Math.min(100, pct) });
+		} else {
+			const cents = parseInt(rawVal, 10);
+			if (Number.isFinite(cents) && cents > 0) map.set(code, { code, type: 'fixed', value: cents });
+		}
+	}
+	return map;
+}
+
+function getConfiguredVouchers() {
+	return parsePromoVouchers(process.env.PROMO_VOUCHERS);
+}
 const MIN_CHARGE_CENTS = Math.max(50, parsePositiveInt(process.env.MIN_CHARGE_CENTS, 109));
 const CURRENCY = String(process.env.CURRENCY || 'cad').trim().toLowerCase() || 'cad';
 const SUPPORT_CONTACT = String(process.env.SUPPORT_CONTACT || '').trim() || null;
@@ -131,6 +176,9 @@ app.post('/webhooks/stripe', express.raw({ type: 'application/json', limit: '1mb
 	}
 
 	const pi = event.data?.object;
+	if (event.id && !store.recordStripeEventIfNew(event.id, event.type, pi?.id || null)) {
+		return res.json({ received: true, duplicate: true });
+	}
 	const printCode = String(pi?.metadata?.printCode || '').trim();
 	if (/^\d{6}$/.test(printCode) && pi?.id) {
 		const codes = readCodes();
@@ -155,7 +203,7 @@ app.post('/webhooks/stripe', express.raw({ type: 'application/json', limit: '1mb
 		}
 	}
 
-	return res.json({ received: true });
+	return res.json({ received: true, duplicate: false });
 });
 
 app.use(express.static(path.join(__dirname, 'public'), {
@@ -190,6 +238,20 @@ const PILOT_METRICS_FILE = process.env.INKDROP_METRICS_FILE
 const RECEIPTS_FILE = process.env.INKDROP_RECEIPTS_FILE
 	? path.resolve(process.env.INKDROP_RECEIPTS_FILE)
 	: path.join(__dirname, 'receipts.jsonl');
+const DB_FILE = process.env.INKDROP_DB_FILE
+	? path.resolve(process.env.INKDROP_DB_FILE)
+	: (process.env.INKDROP_CODES_FILE
+		? path.join(path.dirname(PRINT_CODES_FILE), 'inkdrop.sqlite')
+		: path.join(__dirname, 'inkdrop.sqlite'));
+const store = createStore({
+	dbPath: DB_FILE,
+	legacyJsonPath: process.env.INKDROP_CODES_FILE ? PRINT_CODES_FILE : (fs.existsSync(PRINT_CODES_FILE) ? PRINT_CODES_FILE : null),
+});
+const heartbeatDispatcher = createHeartbeatDispatcher({
+	webhookUrl: HEARTBEAT_WEBHOOK_URL,
+	webhookSecret: HEARTBEAT_WEBHOOK_SECRET,
+	debounceMs: HEARTBEAT_DEBOUNCE_SEC * 1000,
+});
 
 function appendJsonLine(filePath, record) {
 	try {
@@ -208,6 +270,7 @@ function recordDeletionAudit(reason, meta = {}) {
 	};
 	if (typeof meta.bytes === 'number') entry.bytes = meta.bytes;
 	if (typeof meta.ageMinutes === 'number') entry.ageMinutes = meta.ageMinutes;
+	try { store.recordDeletionAuditRow(reason, meta); } catch (_) {}
 	appendJsonLine(DELETION_AUDIT_FILE, entry);
 }
 
@@ -323,7 +386,6 @@ function createRateLimiter(maxHits) {
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
-const printingCodes = new Set();
 
 // helper: sanitize uploaded display filename
 function sanitizeOriginalName(rawName, fallback) {
@@ -359,23 +421,13 @@ function formatPaymentReference(piId) {
 	return cleaned.slice(-6).toUpperCase();
 }
 
-// helper: read/write mapping atomically (temp file + rename)
+// helper: read/write jobs via crash-safe SQLite WAL store (with legacy JSON migration)
 function readCodes() {
-	try {
-		if (fs.existsSync(PRINT_CODES_FILE)) {
-			return JSON.parse(fs.readFileSync(PRINT_CODES_FILE, 'utf8') || '{}');
-		}
-	} catch (e) {
-		console.error('Failed to read print codes file:', e);
-	}
-	return {};
+	return store.readAllJobs();
 }
 
 function writeCodes(codes) {
-	const suffix = crypto.randomBytes(4).toString('hex');
-	const tmpFile = `${PRINT_CODES_FILE}.${process.pid}.${Date.now()}.${suffix}.tmp`;
-	fs.writeFileSync(tmpFile, JSON.stringify(codes, null, 2), 'utf8');
-	fs.renameSync(tmpFile, PRINT_CODES_FILE);
+	store.writeAllJobs(codes);
 }
 
 function generateUniquePrintCode(codes) {
@@ -414,7 +466,7 @@ function cleanupExpiredJobs() {
 	let changed = false;
 
 	for (const [code, job] of Object.entries(codes)) {
-		if (printingCodes.has(code)) continue;
+		if (store.isPrintLocked(code)) continue;
 		const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
 		const isPaidUnprinted = (job.paid === true || job.paymentAuthorized === true) && job.printed !== true;
 		const hasUnverifiedLivePi = !MOCK_PAYMENTS
@@ -561,20 +613,28 @@ async function refitPdfForPaper(pdfBuffer, paperSize = 'legal', marginPt = 16) {
 	return Buffer.from(await outDoc.save());
 }
 
-function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }) {
+function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex, voucher = null }) {
 	const effectiveDuplex = Boolean(isDuplex) && numPages > 1;
 	const firstPagePrice = isColor ? pricing.firstPageColor : pricing.firstPageBw;
 	const extraPagePrice = isColor ? pricing.color : pricing.bw;
 	let pricePerCopy = firstPagePrice + Math.max(0, numPages - 1) * extraPagePrice;
 	if (paperSize === 'legal') pricePerCopy *= pricing.legalMultiplier;
 	if (effectiveDuplex) pricePerCopy *= pricing.duplexDiscount;
-	const baseSubtotalCents = Math.max(Math.round(pricePerCopy * copies), MIN_CHARGE_CENTS);
+	const rawBaseCents = Math.max(Math.round(pricePerCopy * copies), MIN_CHARGE_CENTS);
+
+	let discountCents = 0;
+	if (voucher && voucher.type === 'percent') {
+		discountCents = Math.min(rawBaseCents, Math.round((rawBaseCents * Number(voucher.value || 0)) / 100));
+	} else if (voucher && voucher.type === 'fixed') {
+		discountCents = Math.min(rawBaseCents, Math.round(Number(voucher.value || 0)));
+	}
+	const baseSubtotalCents = Math.max(0, rawBaseCents - discountCents);
 
 	let subtotalCents = baseSubtotalCents;
 	let taxCents = 0;
 	let totalCents = baseSubtotalCents;
 
-	if (TAX_RATE_BPS > 0) {
+	if (baseSubtotalCents > 0 && TAX_RATE_BPS > 0) {
 		if (TAX_INCLUSIVE) {
 			totalCents = baseSubtotalCents;
 			taxCents = Math.round((totalCents * TAX_RATE_BPS) / (10000 + TAX_RATE_BPS));
@@ -587,6 +647,8 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 	}
 
 	return {
+		rawSubtotalCents: rawBaseCents,
+		discountCents,
 		subtotalCents,
 		taxCents,
 		totalCents,
@@ -595,6 +657,7 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 		taxRateBps: TAX_RATE_BPS,
 		taxLabel: TAX_LABEL,
 		taxInclusive: TAX_INCLUSIVE,
+		voucherCode: voucher ? voucher.code : null,
 	};
 }
 
@@ -760,6 +823,42 @@ app.get('/receipt/:ref', (req, res) => {
 	return res.type('html').send(html);
 });
 
+// GET /telemetry -> live zero-PII printer supply, disk & uptime snapshot
+app.get('/telemetry', async (req, res) => {
+	const snapshot = await collectTelemetry({
+		checkPrinterReadyFn: () => checkPrinterReady(),
+		uploadsDir,
+		lowTonerPct: HEARTBEAT_LOW_TONER_PCT,
+		lowDiskPct: HEARTBEAT_LOW_DISK_PCT,
+	});
+	res.status(snapshot.status === 'ok' ? 200 : 503).json(snapshot);
+});
+
+// POST /voucher/validate -> check single-use promo code and preview discounted GST/total
+app.post('/voucher/validate', (req, res) => {
+	const code = String(req.body?.voucherCode || '').trim().toUpperCase();
+	if (!code) return res.status(400).json({ error: 'Please enter a promo code.' });
+	const vouchers = getConfiguredVouchers();
+	const voucher = vouchers.get(code);
+	if (!voucher) return res.status(404).json({ error: 'Invalid promo code.' });
+	if (store.isVoucherRedeemed(code)) {
+		return res.status(409).json({ error: 'This single-use promo code has already been redeemed.' });
+	}
+	const numPages = Math.max(1, parseInt(req.body?.numPages, 10) || 1);
+	const copies = Math.min(MAX_COPIES, Math.max(1, parseInt(req.body?.copies, 10) || 1));
+	const isColor = req.body?.isColor === true;
+	const paperSize = String(req.body?.paperSize || 'letter').toLowerCase() === 'legal' ? 'legal' : 'letter';
+	const isDuplex = req.body?.isDuplex === true;
+	const breakdown = calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex, voucher });
+	return res.json({
+		valid: true,
+		voucherCode: voucher.code,
+		voucherType: voucher.type,
+		voucherValue: voucher.value,
+		...breakdown,
+	});
+});
+
 // GET /printer/status -> check cabinet printer readiness (IPP Get-Printer-Attributes or simulate/pjl status)
 app.get('/printer/status', async (req, res) => {
 	try {
@@ -779,6 +878,7 @@ app.get('/config', (req, res) => {
 		maxUploadMb: MAX_UPLOAD_MB,
 		jobTtlMinutes: JOB_TTL_MINUTES,
 		supportContact: SUPPORT_CONTACT,
+		vouchersEnabled: getConfiguredVouchers().size > 0,
 		pricing: {
 			firstPageBw: pricing.firstPageBw,
 			firstPageColor: pricing.firstPageColor,
@@ -1001,14 +1101,65 @@ app.post('/create-payment-intent', async (req, res) => {
 		});
 	}
 
+	let appliedVoucher = null;
+	const rawVoucherCode = String(req.body?.voucherCode || '').trim().toUpperCase();
+	if (rawVoucherCode) {
+		const vouchers = getConfiguredVouchers();
+		appliedVoucher = vouchers.get(rawVoucherCode) || null;
+		if (!appliedVoucher) {
+			return res.status(400).json({ error: 'Invalid promo code.' });
+		}
+		if (store.isVoucherRedeemed(rawVoucherCode)) {
+			return res.status(409).json({ error: 'This single-use promo code has already been redeemed.' });
+		}
+	}
+
 	const breakdown = calculateAmountCents({
 		numPages: job.numPages,
 		copies,
 		isColor,
 		paperSize,
 		isDuplex: requestedDuplex,
+		voucher: appliedVoucher,
 	});
-	const { subtotalCents, taxCents, totalCents, effectiveDuplex } = breakdown;
+	const { subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
+
+	// 100% single-use voucher -> bypass Stripe completely and authorize free print
+	if (appliedVoucher && totalCents === 0) {
+		const voucherPiId = `pi_voucher_${Date.now()}_${rawCode}`;
+		const voucherRef = formatPaymentReference(voucherPiId);
+		if (!store.redeemVoucher(appliedVoucher.code, { discountCents, paymentReference: voucherRef })) {
+			return res.status(409).json({ error: 'This single-use promo code has already been redeemed.' });
+		}
+		job.paymentIntentId = voucherPiId;
+		job.paymentReference = voucherRef;
+		job.paid = true;
+		job.paidAt = Date.now();
+		job.voucherCode = appliedVoucher.code;
+		job.printOptions = {
+			copies: String(copies),
+			isColor: String(isColor),
+			paperSize,
+			isDuplex: String(effectiveDuplex),
+		};
+		job.amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		writeCodes(codes);
+		return res.json({
+			paymentIntentId: job.paymentIntentId,
+			clientSecret: null,
+			freeVoucher: true,
+			voucherCode: appliedVoucher.code,
+			discountCents,
+			subtotalCents,
+			taxCents,
+			totalCents,
+			finalAmount: 0,
+			taxLabel: TAX_LABEL,
+			taxRateBps: TAX_RATE_BPS,
+			taxInclusive: TAX_INCLUSIVE,
+			mock: MOCK_PAYMENTS,
+		});
+	}
 
 	if (MOCK_PAYMENTS) {
 		job.paymentIntentId = `pi_mock_${Date.now()}_${rawCode}`;
@@ -1018,10 +1169,14 @@ app.post('/create-payment-intent', async (req, res) => {
 			paperSize,
 			isDuplex: String(effectiveDuplex),
 		};
-		job.amountBreakdown = { subtotalCents, taxCents, totalCents };
+		job.amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		if (appliedVoucher) job.voucherCode = appliedVoucher.code;
 		writeCodes(codes);
 		return res.json({
+			paymentIntentId: job.paymentIntentId,
 			clientSecret: 'mock_client_secret',
+			voucherCode: appliedVoucher ? appliedVoucher.code : null,
+			discountCents,
 			subtotalCents,
 			taxCents,
 			totalCents,
@@ -1119,10 +1274,12 @@ app.post('/create-payment-intent', async (req, res) => {
 		}
 		latestCodes[rawCode].paymentIntentId = paymentIntent.id;
 		latestCodes[rawCode].piAttempt = piAttempt;
-		latestCodes[rawCode].amountBreakdown = { subtotalCents, taxCents, totalCents };
+		latestCodes[rawCode].amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		if (appliedVoucher) latestCodes[rawCode].voucherCode = appliedVoucher.code;
 		writeCodes(latestCodes);
 
 		res.json({
+			paymentIntentId: paymentIntent.id,
 			clientSecret: paymentIntent.client_secret,
 			subtotalCents,
 			taxCents,
@@ -1155,16 +1312,16 @@ app.post('/print', async (req, res) => {
 	if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found.' });
 
 	let verifiedPaymentRef = job.paymentReference || formatPaymentReference(job.paymentIntentId);
-	const isMockPi = MOCK_PAYMENTS && String(job.paymentIntentId).startsWith('pi_mock_');
+	const isVoucherPi = String(job.paymentIntentId).startsWith('pi_voucher_') && job.paid === true;
+	const isMockPi = isVoucherPi || (MOCK_PAYMENTS && String(job.paymentIntentId).startsWith('pi_mock_'));
 
-	if (printingCodes.has(rawCode)) {
+	if (!store.acquirePrintLock(rawCode)) {
 		return res.status(409).json({
 			error: 'This print job is already printing. Please wait.',
 			paymentReference: verifiedPaymentRef,
 			supportContact: SUPPORT_CONTACT,
 		});
 	}
-	printingCodes.add(rawCode);
 
 	let paymentIntent = null;
 	let needsCapture = false;
@@ -1232,6 +1389,12 @@ app.post('/print', async (req, res) => {
 		}
 
 		const amountBreakdown = job.amountBreakdown || null;
+		if (job.voucherCode && !isVoucherPi) {
+			store.redeemVoucher(job.voucherCode, {
+				discountCents: amountBreakdown ? amountBreakdown.discountCents || 0 : 0,
+				paymentReference: verifiedPaymentRef,
+			});
+		}
 		unlinkJobFile(job, 'printed');
 		const receiptPayload = {
 			ref: verifiedPaymentRef,
@@ -1313,7 +1476,7 @@ app.post('/print', async (req, res) => {
 			supportContact: SUPPORT_CONTACT,
 		});
 	} finally {
-		printingCodes.delete(rawCode);
+		store.releasePrintLock(rawCode);
 	}
 });
 
@@ -1334,7 +1497,7 @@ async function sweepStuckPreAuths({ nowMs = Date.now(), stripeClient = stripe, s
 	let voided = 0;
 	let changed = false;
 	for (const [code, job] of Object.entries(codes)) {
-		if (printingCodes.has(code)) continue;
+		if (store.isPrintLocked(code)) continue;
 		if (!job || !job.paymentIntentId) continue;
 		if (String(job.paymentIntentId).startsWith('pi_mock_')) continue;
 		if (job.printed === true || job.paid === true) continue;
@@ -1375,6 +1538,22 @@ const cleanupTimer = setInterval(() => {
 }, 15 * 60 * 1000);
 if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 
+if (HEARTBEAT_WEBHOOK_URL && process.env.NODE_ENV !== 'test') {
+	const runHeartbeat = async () => {
+		const snapshot = await collectTelemetry({
+			checkPrinterReadyFn: () => checkPrinterReady(),
+			uploadsDir,
+			lowTonerPct: HEARTBEAT_LOW_TONER_PCT,
+			lowDiskPct: HEARTBEAT_LOW_DISK_PCT,
+		});
+		await heartbeatDispatcher.dispatch(snapshot);
+	};
+	const hbTimer = setInterval(() => {
+		runHeartbeat().catch((e) => console.warn('Heartbeat tick failed:', e.message));
+	}, HEARTBEAT_INTERVAL_SEC * 1000);
+	if (typeof hbTimer.unref === 'function') hbTimer.unref();
+}
+
 if (require.main === module) {
 	app.listen(PORT, '0.0.0.0', () => {
 		const localIP = getLocalIP();
@@ -1385,6 +1564,8 @@ if (require.main === module) {
 
 module.exports = {
 	app,
+	store,
+	parsePromoVouchers,
 	calculateAmountCents,
 	sanitizeOriginalName,
 	hasPdfMagicBytes,

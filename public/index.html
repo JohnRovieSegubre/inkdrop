@@ -20,7 +20,7 @@
                 </span>
             </div>
         </div>
-        <p class="text-center body-md">Upload a PDF or photo to get a secure 6-digit print code.</p>
+        <p class="text-center body-md">Upload a PDF or photo to get a secure 6-digit print code — or pay &amp; print directly from your phone.</p>
 
         <form id="upload-form" class="stack-lg">
             <div>
@@ -38,7 +38,7 @@
                 />
             </div>
             <button type="submit" id="upload-button" class="btn btn-primary btn-full btn-lg">
-                Get Print Code
+                Upload &amp; Continue
             </button>
         </form>
         <div id="message-area" class="message"></div>
@@ -74,14 +74,14 @@
             <p id="est-breakdown" class="hint"></p>
         </section>
         <p id="trust-copy" class="trust-note">
-            Files are deleted automatically right after printing (or when your code expires). Prices include transparent stepped rates and tax shown before payment at the kiosk.
+            Files are deleted automatically right after printing (or when your code expires). Prices include transparent stepped rates and tax shown before payment.
             <a href="/placard.html" class="placard-link">Printable QR placard</a>
         </p>
     </div>
 
     <div id="result-container" class="card card-result stack-md" hidden>
         <h2 class="success-title">Upload Successful!</h2>
-        <p class="body-md">Take this code to the kiosk to customize and print your document:</p>
+        <p class="body-md">Pay &amp; print right from your phone below, or enter this code at the kiosk:</p>
         <div id="print-code" class="code-display"></div>
         <div class="row-justify-center">
             <button type="button" id="copy-code-button" class="btn btn-secondary">
@@ -94,7 +94,61 @@
             &middot; Pages detected: <span id="pages-count" class="font-semibold text-dark"></span>
         </p>
         <p id="expiry-hint" class="hint font-semibold"></p>
-        <p class="hint">You'll choose copies, color, paper size, and pay at the kiosk.</p>
+
+        <section id="express-checkout" class="express-checkout" aria-label="Phone-Only Express Checkout">
+            <div class="express-head">
+                <span class="express-title">Express Phone Checkout</span>
+                <span id="exp-total" class="est-total">—</span>
+            </div>
+            <div class="preview-grid">
+                <label class="preview-field">Copies
+                    <input type="number" id="exp-copies" min="1" max="99" value="1" class="preview-input" />
+                </label>
+                <label class="preview-field">Color
+                    <select id="exp-color" class="preview-input">
+                        <option value="bw">B&amp;W</option>
+                        <option value="color">Color</option>
+                    </select>
+                </label>
+                <label class="preview-field">Paper
+                    <select id="exp-paper" class="preview-input">
+                        <option value="letter">Letter</option>
+                        <option value="legal">Legal</option>
+                    </select>
+                </label>
+                <label class="preview-check">
+                    <input type="checkbox" id="exp-duplex" />
+                    <span>Double-sided</span>
+                </label>
+            </div>
+            <div id="exp-voucher-section" hidden>
+                <label for="exp-voucher-input" class="preview-field">Promo / Voucher Code (optional)</label>
+                <div class="voucher-row">
+                    <input type="text" id="exp-voucher-input" class="preview-input" placeholder="e.g. WELCOME100" maxlength="32" autocomplete="off" />
+                    <button type="button" id="exp-voucher-apply" class="btn btn-secondary voucher-btn">Apply</button>
+                </div>
+                <p id="exp-voucher-status" class="hint" role="status" aria-live="polite"></p>
+            </div>
+            <p id="exp-breakdown" class="hint"></p>
+            <div id="exp-stripe-box" class="payment-box stack-sm" hidden>
+                <div id="exp-payment-element"></div>
+                <button type="button" id="exp-confirm-stripe-btn" class="btn btn-green btn-full">
+                    Confirm Payment &amp; Print
+                </button>
+            </div>
+            <button type="button" id="exp-pay-print-btn" class="btn btn-primary btn-full">
+                Pay &amp; Print From Phone
+            </button>
+            <div id="exp-message" class="message" role="status" aria-live="polite"></div>
+            <div id="exp-done-box" class="exp-done-box" hidden>
+                <p class="message-success">Print job sent! Pick up your pages at the printer.</p>
+                <p class="hint">Reference: <span id="exp-receipt-ref" class="receipt-code"></span></p>
+                <a id="exp-receipt-link" href="#" target="_blank" rel="noopener" class="btn btn-secondary exp-receipt-link" hidden>
+                    View / Print Itemized Receipt
+                </a>
+            </div>
+        </section>
+
         <button type="button" id="upload-another-button" class="btn btn-soft">
             Upload Another File
         </button>
@@ -127,33 +181,67 @@
         const estTotalEl = document.getElementById('est-total');
         const estBreakdownEl = document.getElementById('est-breakdown');
 
+        const expCopiesInput = document.getElementById('exp-copies');
+        const expColorSelect = document.getElementById('exp-color');
+        const expPaperSelect = document.getElementById('exp-paper');
+        const expDuplexCheck = document.getElementById('exp-duplex');
+        const expTotalEl = document.getElementById('exp-total');
+        const expBreakdownEl = document.getElementById('exp-breakdown');
+        const expVoucherSection = document.getElementById('exp-voucher-section');
+        const expVoucherInput = document.getElementById('exp-voucher-input');
+        const expVoucherApply = document.getElementById('exp-voucher-apply');
+        const expVoucherStatus = document.getElementById('exp-voucher-status');
+        const expStripeBox = document.getElementById('exp-stripe-box');
+        const expPaymentElementEl = document.getElementById('exp-payment-element');
+        const expConfirmStripeBtn = document.getElementById('exp-confirm-stripe-btn');
+        const expPayPrintBtn = document.getElementById('exp-pay-print-btn');
+        const expMessage = document.getElementById('exp-message');
+        const expDoneBox = document.getElementById('exp-done-box');
+        const expReceiptRef = document.getElementById('exp-receipt-ref');
+        const expReceiptLink = document.getElementById('exp-receipt-link');
+
         let maxUploadMb = 25;
         let jobTtlMinutes = 120;
         let activePricing = null;
+        let mockPayments = false;
+        let publishableKey = null;
+        let vouchersEnabled = false;
+        let currentUpload = null;
+        let appliedVoucher = null;
+        let stripeInstance = null;
+        let stripeElements = null;
+        let activePaymentIntentId = null;
 
         function fmtMoney(cents, currency) {
             return `${String(currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
         }
 
-        function updatePriceEstimate() {
-            if (!activePricing) return;
-            const numPages = Math.max(1, parseInt(estPagesInput.value, 10) || 1);
-            const copies = Math.min(99, Math.max(1, parseInt(estCopiesInput.value, 10) || 1));
-            const isColor = estColorSelect.value === 'color';
-            const paperSize = estPaperSelect.value === 'legal' ? 'legal' : 'letter';
-            const isDuplex = estDuplexCheck.checked && numPages > 1;
+        function computeQuote(numPages, copies, isColor, paperSize, isDuplex, voucher) {
+            if (!activePricing) return null;
+            const safePages = Math.max(1, parseInt(numPages, 10) || 1);
+            const safeCopies = Math.min(99, Math.max(1, parseInt(copies, 10) || 1));
+            const duplexEffective = Boolean(isDuplex) && safePages > 1;
             const firstPage = isColor ? Number(activePricing.firstPageColor || 129) : Number(activePricing.firstPageBw || 109);
             const extraPage = isColor ? Number(activePricing.color || 50) : Number(activePricing.bw || 25);
-            let perCopy = firstPage + Math.max(0, numPages - 1) * extraPage;
+            let perCopy = firstPage + Math.max(0, safePages - 1) * extraPage;
             if (paperSize === 'legal') perCopy *= Number(activePricing.legalMultiplier || 1.25);
-            if (isDuplex) perCopy *= Number(activePricing.duplexDiscount || 0.95);
-            const baseCents = Math.max(Math.round(perCopy * copies), Number(activePricing.minChargeCents || 109));
+            if (duplexEffective) perCopy *= Number(activePricing.duplexDiscount || 0.95);
+            const rawBaseCents = Math.max(Math.round(perCopy * safeCopies), Number(activePricing.minChargeCents || 109));
+            let discountCents = 0;
+            if (voucher) {
+                if (voucher.voucherType === 'percent') {
+                    discountCents = Math.min(rawBaseCents, Math.round((rawBaseCents * voucher.voucherValue) / 100));
+                } else if (voucher.voucherType === 'fixed') {
+                    discountCents = Math.min(rawBaseCents, voucher.voucherValue);
+                }
+            }
+            const baseAfterDiscount = Math.max(0, rawBaseCents - discountCents);
             const rateBps = Number(activePricing.taxRateBps || 0);
             const taxLabel = activePricing.taxLabel || 'GST';
-            let subtotalCents = baseCents;
+            let subtotalCents = baseAfterDiscount;
             let taxCents = 0;
-            let totalCents = baseCents;
-            if (rateBps > 0) {
+            let totalCents = baseAfterDiscount;
+            if (rateBps > 0 && baseAfterDiscount > 0) {
                 if (activePricing.taxInclusive) {
                     taxCents = Math.round((totalCents * rateBps) / (10000 + rateBps));
                     subtotalCents = totalCents - taxCents;
@@ -163,14 +251,257 @@
                 }
             }
             const ratePct = (rateBps / 100).toFixed(2).replace(/\.00$/, '');
-            estTotalEl.textContent = fmtMoney(totalCents, activePricing.currency);
-            estBreakdownEl.textContent = `Subtotal ${fmtMoney(subtotalCents, activePricing.currency)} + ${taxLabel} (${ratePct}%) ${fmtMoney(taxCents, activePricing.currency)}`;
+            return { rawBaseCents, discountCents, subtotalCents, taxCents, totalCents, taxLabel, ratePct };
+        }
+
+        function updatePriceEstimate() {
+            const q = computeQuote(
+                estPagesInput.value,
+                estCopiesInput.value,
+                estColorSelect.value === 'color',
+                estPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                estDuplexCheck.checked,
+                null
+            );
+            if (!q) return;
+            estTotalEl.textContent = fmtMoney(q.totalCents, activePricing.currency);
+            estBreakdownEl.textContent = `Subtotal ${fmtMoney(q.subtotalCents, activePricing.currency)} + ${q.taxLabel} (${q.ratePct}%) ${fmtMoney(q.taxCents, activePricing.currency)}`;
+        }
+
+        function updateExpressQuote() {
+            if (!currentUpload || !activePricing) return;
+            const numPages = currentUpload.numPages || 1;
+            expDuplexCheck.disabled = numPages <= 1;
+            if (numPages <= 1) expDuplexCheck.checked = false;
+            const q = computeQuote(
+                numPages,
+                expCopiesInput.value,
+                expColorSelect.value === 'color',
+                expPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                expDuplexCheck.checked,
+                appliedVoucher
+            );
+            if (!q) return;
+            expTotalEl.textContent = q.totalCents === 0 ? 'FREE' : fmtMoney(q.totalCents, activePricing.currency);
+            const parts = [];
+            if (q.discountCents > 0 && appliedVoucher) {
+                parts.push(`Promo ${appliedVoucher.voucherCode}: -${fmtMoney(q.discountCents, activePricing.currency)}`);
+            }
+            parts.push(`Subtotal ${fmtMoney(q.subtotalCents, activePricing.currency)}`);
+            parts.push(`${q.taxLabel} (${q.ratePct}%) ${fmtMoney(q.taxCents, activePricing.currency)}`);
+            expBreakdownEl.textContent = parts.join(' · ');
+
+            if (q.totalCents === 0) {
+                expPayPrintBtn.textContent = 'Print Free with Voucher';
+            } else if (mockPayments) {
+                expPayPrintBtn.textContent = `Express Pay & Print (${fmtMoney(q.totalCents, activePricing.currency)} Demo)`;
+            } else {
+                expPayPrintBtn.textContent = `Pay & Print From Phone (${fmtMoney(q.totalCents, activePricing.currency)})`;
+            }
+        }
+
+        function resetExpressState() {
+            appliedVoucher = null;
+            activePaymentIntentId = null;
+            expCopiesInput.value = '1';
+            expColorSelect.value = 'bw';
+            expPaperSelect.value = 'letter';
+            expDuplexCheck.checked = false;
+            expVoucherInput.value = '';
+            expVoucherStatus.textContent = '';
+            expVoucherStatus.className = 'hint';
+            expMessage.textContent = '';
+            expMessage.className = 'message';
+            expStripeBox.hidden = true;
+            expPaymentElementEl.innerHTML = '';
+            stripeElements = null;
+            expDoneBox.hidden = true;
+            expReceiptRef.textContent = '';
+            expReceiptLink.hidden = true;
+            expPayPrintBtn.hidden = false;
+            expPayPrintBtn.disabled = false;
+        }
+
+        function loadStripeSdk() {
+            if (window.Stripe) return Promise.resolve();
+            return new Promise((resolve, reject) => {
+                const s = document.createElement('script');
+                s.src = 'https://js.stripe.com/v3/';
+                s.async = true;
+                s.onload = () => resolve();
+                s.onerror = () => reject(new Error('Could not load Stripe payment library.'));
+                document.head.appendChild(s);
+            });
         }
 
         [estPagesInput, estCopiesInput, estColorSelect, estPaperSelect, estDuplexCheck].forEach((el) => {
             el.addEventListener('input', updatePriceEstimate);
             el.addEventListener('change', updatePriceEstimate);
         });
+
+        [expCopiesInput, expColorSelect, expPaperSelect, expDuplexCheck].forEach((el) => {
+            el.addEventListener('input', () => {
+                expStripeBox.hidden = true;
+                expPayPrintBtn.hidden = false;
+                updateExpressQuote();
+            });
+            el.addEventListener('change', () => {
+                expStripeBox.hidden = true;
+                expPayPrintBtn.hidden = false;
+                updateExpressQuote();
+            });
+        });
+
+        expVoucherApply.addEventListener('click', async () => {
+            if (!currentUpload) return;
+            const code = expVoucherInput.value.trim().toUpperCase();
+            if (!code) {
+                appliedVoucher = null;
+                expVoucherStatus.textContent = 'Voucher cleared.';
+                expVoucherStatus.className = 'hint';
+                updateExpressQuote();
+                return;
+            }
+            expVoucherApply.disabled = true;
+            expVoucherStatus.textContent = 'Checking voucher...';
+            expVoucherStatus.className = 'hint message-info';
+            try {
+                const resp = await fetch('/voucher/validate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        voucherCode: code,
+                        numPages: currentUpload.numPages || 1,
+                        copies: parseInt(expCopiesInput.value, 10) || 1,
+                        isColor: expColorSelect.value === 'color',
+                        paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                        isDuplex: expDuplexCheck.checked,
+                    }),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    appliedVoucher = null;
+                    expVoucherStatus.textContent = data.error || 'Voucher is invalid or already used.';
+                    expVoucherStatus.className = 'hint message-error';
+                } else {
+                    appliedVoucher = data;
+                    expVoucherStatus.textContent = `Applied ${data.voucherCode} (-${fmtMoney(data.discountCents, activePricing?.currency)})`;
+                    expVoucherStatus.className = 'hint message-success';
+                }
+                updateExpressQuote();
+            } catch (_) {
+                expVoucherStatus.textContent = 'Could not verify voucher. Try again.';
+                expVoucherStatus.className = 'hint message-error';
+            } finally {
+                expVoucherApply.disabled = false;
+            }
+        });
+
+        async function executeExpressPrint(paymentIntentId) {
+            expMessage.textContent = 'Sending job to printer...';
+            expMessage.className = 'message message-info';
+            const resp = await fetch('/print', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    printCode: currentUpload.printCode,
+                    paymentIntentId,
+                    copies: parseInt(expCopiesInput.value, 10) || 1,
+                    isColor: expColorSelect.value === 'color',
+                    paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                    isDuplex: expDuplexCheck.checked,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                throw new Error(data.error || 'Printing failed.');
+            }
+            expMessage.textContent = '';
+            expStripeBox.hidden = true;
+            expPayPrintBtn.hidden = true;
+            expDoneBox.hidden = false;
+            expReceiptRef.textContent = data.paymentReference || 'DONE';
+            if (data.receiptUrl) {
+                expReceiptLink.href = data.receiptUrl;
+                expReceiptLink.hidden = false;
+            }
+            clearExpiryCountdown();
+        }
+
+        expPayPrintBtn.addEventListener('click', async () => {
+            if (!currentUpload) return;
+            expPayPrintBtn.disabled = true;
+            expMessage.textContent = 'Preparing payment...';
+            expMessage.className = 'message message-info';
+            try {
+                const piResp = await fetch('/create-payment-intent', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        printCode: currentUpload.printCode,
+                        copies: parseInt(expCopiesInput.value, 10) || 1,
+                        isColor: expColorSelect.value === 'color',
+                        paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                        isDuplex: expDuplexCheck.checked,
+                        voucherCode: appliedVoucher ? appliedVoucher.voucherCode : undefined,
+                    }),
+                });
+                const piData = await piResp.json().catch(() => ({}));
+                if (!piResp.ok) {
+                    throw new Error(piData.error || 'Could not start checkout.');
+                }
+                activePaymentIntentId = piData.paymentIntentId;
+
+                if (piData.freeVoucher || mockPayments) {
+                    await executeExpressPrint(activePaymentIntentId);
+                    return;
+                }
+
+                if (!publishableKey) {
+                    throw new Error('Stripe publishable key is not configured.');
+                }
+                await loadStripeSdk();
+                if (!stripeInstance) {
+                    stripeInstance = window.Stripe(publishableKey);
+                }
+                stripeElements = stripeInstance.elements({ clientSecret: piData.clientSecret });
+                const paymentElement = stripeElements.create('payment');
+                expPaymentElementEl.innerHTML = '';
+                paymentElement.mount('#exp-payment-element');
+                expStripeBox.hidden = false;
+                expPayPrintBtn.hidden = true;
+                expMessage.textContent = 'Enter payment details below to print immediately.';
+                expMessage.className = 'message message-info';
+            } catch (err) {
+                expMessage.textContent = err.message || 'Checkout failed.';
+                expMessage.className = 'message message-error';
+            } finally {
+                expPayPrintBtn.disabled = false;
+            }
+        });
+
+        expConfirmStripeBtn.addEventListener('click', async () => {
+            if (!stripeInstance || !stripeElements || !activePaymentIntentId) return;
+            expConfirmStripeBtn.disabled = true;
+            expMessage.textContent = 'Authorizing payment...';
+            expMessage.className = 'message message-info';
+            try {
+                const { error } = await stripeInstance.confirmPayment({
+                    elements: stripeElements,
+                    redirect: 'if_required',
+                });
+                if (error) {
+                    throw new Error(error.message || 'Payment authorization failed.');
+                }
+                await executeExpressPrint(activePaymentIntentId);
+            } catch (err) {
+                expMessage.textContent = err.message || 'Payment failed.';
+                expMessage.className = 'message message-error';
+            } finally {
+                expConfirmStripeBtn.disabled = false;
+            }
+        });
+
         let expiryTimer = null;
         let copyFeedbackTimer = null;
         let printerPollTimer = null;
@@ -300,10 +631,17 @@
                 if (cfg && Number.isFinite(cfg.jobTtlMinutes) && cfg.jobTtlMinutes > 0) {
                     jobTtlMinutes = cfg.jobTtlMinutes;
                 }
+                if (cfg) {
+                    mockPayments = Boolean(cfg.mockPayments);
+                    publishableKey = cfg.publishableKey || null;
+                    vouchersEnabled = Boolean(cfg.vouchersEnabled);
+                    expVoucherSection.hidden = !vouchersEnabled;
+                }
                 if (cfg && cfg.pricing) {
                     activePricing = cfg.pricing;
                     pricingPreview.hidden = false;
                     updatePriceEstimate();
+                    updateExpressQuote();
                 }
             })
             .catch(() => {});
@@ -313,6 +651,8 @@
         uploadAnotherButton.addEventListener('click', () => {
             clearExpiryCountdown();
             copyFeedback.textContent = '';
+            currentUpload = null;
+            resetExpressState();
             uploadForm.reset();
             messageArea.textContent = '';
             messageArea.className = 'message';
@@ -360,10 +700,20 @@
                     throw new Error(result.error || 'Server responded with an error.');
                 }
 
+                currentUpload = {
+                    printCode: result.printCode,
+                    numPages: result.numPages || 1,
+                    originalName: result.originalName || file.name,
+                };
                 printCodeDisplay.textContent = result.printCode;
-                uploadedFilenameDisplay.textContent = result.originalName || file.name;
+                uploadedFilenameDisplay.textContent = currentUpload.originalName;
                 pagesCountDisplay.textContent = result.numPages ?? '—';
-                if (Number.isInteger(result.numPages) && result.numPages > 0) { estPagesInput.value = String(result.numPages); updatePriceEstimate(); }
+                if (Number.isInteger(result.numPages) && result.numPages > 0) {
+                    estPagesInput.value = String(result.numPages);
+                    updatePriceEstimate();
+                }
+                resetExpressState();
+                updateExpressQuote();
                 copyFeedback.textContent = '';
                 startExpiryCountdown(jobTtlMinutes);
 
