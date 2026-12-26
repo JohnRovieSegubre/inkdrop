@@ -13,12 +13,15 @@ process.env.MOCK_PAYMENTS = 'true';
 process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
 process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
 process.env.LOOKUP_RATE_LIMIT = '100';
+process.env.UPLOAD_RATE_LIMIT = '100';
+process.env.PAYMENT_RATE_LIMIT = '100';
 process.env.SUPPORT_CONTACT = 'desk@inkdrop.local';
 
 const {
 	app,
 	calculateAmountCents,
 	sanitizeOriginalName,
+	hasPdfMagicBytes,
 	cleanupExpiredJobs,
 	convertImageToPdf,
 	fitImageToPaper,
@@ -45,7 +48,7 @@ after(async () => {
 });
 
 describe('InkDrop pricing & helpers', () => {
-	it('ignores duplex discount on 1-page documents and enforces $0.50 minimum', () => {
+	it('applies stepped 1st-page pricing, ignores duplex on 1-page docs, and computes 5% GST', () => {
 		const res = calculateAmountCents({
 			numPages: 1,
 			copies: 1,
@@ -54,10 +57,16 @@ describe('InkDrop pricing & helpers', () => {
 			isDuplex: true,
 		});
 		assert.equal(res.effectiveDuplex, false);
-		assert.equal(res.finalAmountInCents, 50);
+		assert.equal(res.subtotalCents, 109);
+		assert.equal(res.taxCents, 5);
+		assert.equal(res.totalCents, 114);
+		assert.equal(res.finalAmountInCents, 114);
+		assert.equal(res.taxLabel, 'GST');
+		assert.equal(res.taxRateBps, 500);
+		assert.equal(res.taxInclusive, false);
 	});
 
-	it('applies duplex discount on multi-page documents', () => {
+	it('applies stepped 1st-page color, legal multiplier, duplex discount, and 5% GST on multi-page docs', () => {
 		const res = calculateAmountCents({
 			numPages: 2,
 			copies: 3,
@@ -66,8 +75,11 @@ describe('InkDrop pricing & helpers', () => {
 			isDuplex: true,
 		});
 		assert.equal(res.effectiveDuplex, true);
-		// 2 * 50 * 1.25 * 0.95 * 3 = 356.25 -> 356 cents
-		assert.equal(res.finalAmountInCents, 356);
+		// (129 + 50) * 1.25 * 0.95 * 3 = 637.6875 -> 638 cents subtotal; 5% GST = 32 cents; total = 670 cents
+		assert.equal(res.subtotalCents, 638);
+		assert.equal(res.taxCents, 32);
+		assert.equal(res.totalCents, 670);
+		assert.equal(res.finalAmountInCents, 670);
 	});
 
 	it('sanitizes uploaded filenames safely', () => {
@@ -127,9 +139,14 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(j.maxUploadMb, 25);
 		assert.equal(j.jobTtlMinutes, 120);
 		assert.equal(j.supportContact, 'desk@inkdrop.local');
-		assert.equal(j.pricing.minChargeCents, 50);
-		assert.equal(j.pricing.minChargeDollars, 0.5);
+		assert.equal(j.pricing.firstPageBw, 109);
+		assert.equal(j.pricing.firstPageColor, 129);
+		assert.equal(j.pricing.minChargeCents, 109);
+		assert.equal(j.pricing.minChargeDollars, 1.09);
 		assert.equal(j.pricing.currency, 'cad');
+		assert.equal(j.pricing.taxRateBps, 500);
+		assert.equal(j.pricing.taxLabel, 'GST');
+		assert.equal(j.pricing.taxInclusive, false);
 	});
 
 	it('handles PDF upload without priceQuote, validates copies, and completes mock pay + print with receipt ref', async () => {
@@ -157,6 +174,7 @@ describe('InkDrop HTTP endpoints', () => {
 		});
 		assert.equal(details.status, 200);
 		const dJson = await details.json();
+		assert.equal('filename' in dJson, false, 'internal storage filename must not be exposed');
 		assert.equal(dJson.originalName, 'resume-final.pdf');
 		assert.equal(dJson.numPages, 2);
 		assert.equal(dJson.alreadyPaid, false);
@@ -186,7 +204,11 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(pi.status, 200);
 		const piJson = await pi.json();
 		assert.equal(piJson.mock, true);
-		assert.equal(piJson.finalAmount, 356);
+		assert.equal(piJson.subtotalCents, 638);
+		assert.equal(piJson.taxCents, 32);
+		assert.equal(piJson.totalCents, 670);
+		assert.equal(piJson.finalAmount, 670);
+		assert.equal(piJson.taxLabel, 'GST');
 
 		// Print + secure delete + receipt reference & support contact
 		const pr = await fetch(`${baseUrl}/print`, {
@@ -433,6 +455,104 @@ describe('InkDrop HTTP endpoints', () => {
 		assert.equal(octRes.status, 200);
 		const oj = await octRes.json();
 		assert.equal(oj.numPages, 1);
+	});
+
+	it('rejects spoofed PDF uploads missing %PDF- magic bytes', async () => {
+		assert.equal(hasPdfMagicBytes(Buffer.from('%PDF-1.7')), true);
+		assert.equal(hasPdfMagicBytes(Buffer.from('<html>not a pdf</html>')), false);
+
+		const fakeForm = new FormData();
+		fakeForm.append('file', new Blob(['not really a pdf'], { type: 'application/pdf' }), 'spoof.pdf');
+		const fakeRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: fakeForm });
+		assert.equal(fakeRes.status, 400);
+		const fj = await fakeRes.json();
+		assert.match(fj.error, /Invalid PDF file header/i);
+	});
+
+	it('sets baseline security headers and fails closed on unconfigured /webhooks/stripe', async () => {
+		const r = await fetch(`${baseUrl}/health`);
+		assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+		assert.equal(r.headers.get('x-frame-options'), 'DENY');
+		assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+		assert.match(r.headers.get('content-security-policy') || '', /default-src 'self'/);
+
+		const wh = await fetch(`${baseUrl}/webhooks/stripe`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ id: 'evt_test' }),
+		});
+		assert.equal(wh.status, 503);
+	});
+
+	it('enforces /webhooks/stripe signature verification and /upload + /create-payment-intent rate limits', async () => {
+		const savedSecret = process.env.STRIPE_WEBHOOK_SECRET;
+		const savedUploadLimit = process.env.UPLOAD_RATE_LIMIT;
+		const savedPaymentLimit = process.env.PAYMENT_RATE_LIMIT;
+		process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_secret_123';
+		process.env.UPLOAD_RATE_LIMIT = '1';
+		process.env.PAYMENT_RATE_LIMIT = '1';
+
+		const serverPath = require.resolve('../server');
+		const prevCached = require.cache[serverPath];
+		delete require.cache[serverPath];
+		let isolatedServer;
+		try {
+			const { app: isolatedApp } = require('../server');
+			await new Promise((resolve) => {
+				isolatedServer = isolatedApp.listen(0, '127.0.0.1', resolve);
+			});
+			const isoUrl = `http://127.0.0.1:${isolatedServer.address().port}`;
+
+			// Missing signature header -> 400
+			const noSig = await fetch(`${isoUrl}/webhooks/stripe`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ id: 'evt_1' }),
+			});
+			assert.equal(noSig.status, 400);
+
+			// Invalid signature header -> 400
+			const badSig = await fetch(`${isoUrl}/webhooks/stripe`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'Stripe-Signature': 't=123,v1=deadbeef',
+				},
+				body: JSON.stringify({ id: 'evt_2' }),
+			});
+			assert.equal(badSig.status, 400);
+
+			// /upload rate limit -> 2nd request gets 429
+			const f1 = new FormData();
+			f1.append('file', new Blob(['bad'], { type: 'application/pdf' }), 'a.pdf');
+			const u1 = await fetch(`${isoUrl}/upload`, { method: 'POST', body: f1 });
+			assert.equal(u1.status, 400);
+			const f2 = new FormData();
+			f2.append('file', new Blob(['bad'], { type: 'application/pdf' }), 'b.pdf');
+			const u2 = await fetch(`${isoUrl}/upload`, { method: 'POST', body: f2 });
+			assert.equal(u2.status, 429);
+
+			// /create-payment-intent rate limit -> 2nd request gets 429
+			const p1 = await fetch(`${isoUrl}/create-payment-intent`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ printCode: 'bad' }),
+			});
+			assert.equal(p1.status, 400);
+			const p2 = await fetch(`${isoUrl}/create-payment-intent`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ printCode: 'bad' }),
+			});
+			assert.equal(p2.status, 429);
+		} finally {
+			if (isolatedServer) await new Promise((resolve) => isolatedServer.close(resolve));
+			require.cache[serverPath] = prevCached;
+			if (savedSecret === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+			else process.env.STRIPE_WEBHOOK_SECRET = savedSecret;
+			process.env.UPLOAD_RATE_LIMIT = savedUploadLimit;
+			process.env.PAYMENT_RATE_LIMIT = savedPaymentLimit;
+		}
 	});
 });
 
