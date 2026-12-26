@@ -1090,7 +1090,7 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 		assert.match(indexHtml, /pricing-preview/);
 		assert.match(indexHtml, /image\/heic/);
-		assert.match(indexHtml, /placard\.html/);
+		assert.doesNotMatch(indexHtml, /placard\.html/);
 	});
 
 	it('carries over phone-side preferredOptions from /upload to /get-job-details and includes PR #7 UX bug fixes in kiosk.html & index.html', async () => {
@@ -1470,5 +1470,44 @@ describe('True-to-Paper Mobile Print Preview & Tier 1 Print-Edit Controls', () =
 		for (const id of ['paper-sheet', 'paper-preview-img', 'duplex-badge', 'prev-page-btn', 'next-page-btn', 'rotate-left-btn', 'rotate-right-btn', 'exp-fit-mode', 'exp-orientation', 'crop-warning', 'exp-page-range', 'exp-preview-confirm']) {
 			assert.match(indexHtml, new RegExp(`id=["']${id}["']`));
 		}
+	});
+});
+
+describe('Walk-Up UX Fixes, Off-Hours Recovery & QR Capacity', () => {
+	it('removes internal /placard.html link from index.html, persists active job in sessionStorage, and meets WCAG AA contrast', () => {
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		const stylesCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+		const trustStart = indexHtml.indexOf('id="trust-copy"');
+		assert.ok(trustStart !== -1, 'trust-copy section missing');
+		const trustSection = indexHtml.slice(trustStart, indexHtml.indexOf('</p>', trustStart));
+		assert.equal(trustSection.includes('/placard.html'), false, 'internal /placard.html link leaked into #trust-copy');
+		assert.match(indexHtml, /ACTIVE_JOB_STORAGE_KEY\s*=\s*'inkdrop_active_job'/);
+		assert.match(indexHtml, /sessionStorage\.setItem/);
+		assert.match(indexHtml, /sessionStorage\.removeItem/);
+		assert.match(stylesCss, /\.brand-subtitle\s*\{[\s\S]*?color:\s*#c2410c;/);
+		assert.match(stylesCss, /\.hint-muted\s*\{[\s\S]*?color:\s*var\(--gray-600\);/);
+	});
+
+	it('fails closed on kiosk.html printer status network errors and maps raw IPP reasons to plain English', () => {
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		assert.match(kioskHtml, /Status unavailable — retrying automatically/);
+		assert.match(kioskHtml, /catch\s*\(_\)\s*\{\s*\n?\s*printerAvailable\s*=\s*false;/);
+		assert.match(kioskHtml, /function humanizePrinterReason\(/);
+		assert.match(kioskHtml, /Paper jam — please alert staff/);
+		assert.match(kioskHtml, /Out of paper — waiting for refill/);
+	});
+
+	it('encodes URLs beyond Version 4 (78 bytes) in placard.html inline QR generator (Versions 1-6, EC-L)', () => {
+		const placardHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'placard.html'), 'utf8');
+		const scriptMatch = placardHtml.match(/<script>([\s\S]*?)<\/script>/);
+		assert.ok(scriptMatch, 'placard inline script missing');
+		const qrMatch = scriptMatch[1].match(/(const QR = \(\(\) => \{[\s\S]*?\}\)\(\);)/);
+		assert.ok(qrMatch, 'QR IIFE missing from placard.html');
+		const QR = new Function(`${qrMatch[1]}; return QR;`)();
+		const longUrl = 'https://kiosk.inkdrop.ca/?venue=fort-simpson-nahanni-visitor-centre&source=lobby-table-tent&campaign=pilot-2026-q1&ref=01';
+		assert.ok(longUrl.length > 78 && longUrl.length <= 134, `unexpected test URL length: ${longUrl.length}`);
+		const svg = QR.renderSvg(longUrl);
+		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
+		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
 	});
 });

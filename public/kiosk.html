@@ -553,6 +553,20 @@
       ui.payButton.disabled = !printerAvailable || isRequestInFlight;
     }
 
+    function humanizePrinterReason(raw) {
+      const s = String(raw || '').toLowerCase();
+      if (!s) return 'Printer needs attention — no charge was kept';
+      if (s.includes('media-jam') || s.includes('jam')) return 'Paper jam — please alert staff; any hold is released automatically';
+      if (s.includes('media-empty') || s.includes('out of paper') || s.includes('no paper')) return 'Out of paper — waiting for refill; no charge was kept';
+      if (s.includes('toner-empty') || s.includes('marker-supply-empty') || s.includes('ink')) return 'Out of toner/ink — waiting for replacement; no charge was kept';
+      if (s.includes('cover-open') || s.includes('door-open')) return 'Printer cover is open — close it or ask staff for help';
+      if (s.includes('output-area-full')) return 'Output tray is full — please ask staff to clear it';
+      if (s.includes('offline-report') || s.includes('offline') || s.includes('unreachable') || s.includes('econnrefused')) return 'Printer is currently offline — please retry shortly';
+      if (s.includes('paused') || s.includes('stopped')) return 'Printer is paused for service — please try again shortly';
+      if (s.includes('timeout') || s.includes('timed out') || s.includes('abort')) return 'Printer timed out — please retry or contact support';
+      return String(raw);
+    }
+
     function setPrinterBanner(kind, text) {
       ui.printerBanner.className = `status-banner ${kind}`;
       ui.printerBannerText.textContent = text;
@@ -572,13 +586,13 @@
         } else {
           printerAvailable = false;
           const reason = Array.isArray(data.fatalReasons) && data.fatalReasons.length > 0
-            ? data.fatalReasons.join(', ')
-            : (data.error || 'Needs attention');
-          setPrinterBanner('status-err', `Printer Unavailable (${reason}) — payments paused`);
+            ? data.fatalReasons.map(humanizePrinterReason).join('; ')
+            : humanizePrinterReason(data.error || 'Needs attention');
+          setPrinterBanner('status-err', `Printer unavailable: ${reason}. Payments are paused.`);
         }
       } catch (_) {
-        printerAvailable = true;
-        setPrinterBanner('status-warn', 'Could not verify printer status — retrying automatically');
+        printerAvailable = false;
+        setPrinterBanner('status-warn', 'Status unavailable — retrying automatically. Payments paused until confirmed.');
       }
       applyPrinterAvailability();
     }
@@ -1063,7 +1077,7 @@
       }, 45000);
       const jr = await pr.json().catch(() => ({}));
       if (!pr.ok) {
-        const err = new Error(appendSupportAndRef(jr.error || 'Print failed', jr.paymentReference, jr.supportContact));
+        const err = new Error(appendSupportAndRef(humanizePrinterReason(jr.error || 'Print failed'), jr.paymentReference, jr.supportContact));
         err.status = pr.status;
         err.paymentVoided = Boolean(jr.paymentVoided);
         err.paymentReference = jr.paymentReference;

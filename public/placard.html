@@ -77,14 +77,16 @@
     </main>
 
     <script>
-        // Minimal zero-dependency QR Code SVG encoder (ISO/IEC 18004, Versions 1-4, Byte mode, EC-L)
+        // Minimal zero-dependency QR Code SVG encoder (ISO/IEC 18004, Versions 1-6, Byte mode, EC-L)
         const QR = (() => {
             const VERSIONS = [
                 null,
-                { size: 21, totalCw: 26, dataCw: 19, ecCw: 7, maxBytes: 17, align: [] },
-                { size: 25, totalCw: 44, dataCw: 34, ecCw: 10, maxBytes: 32, align: [6, 18] },
-                { size: 29, totalCw: 70, dataCw: 55, ecCw: 15, maxBytes: 53, align: [6, 22] },
-                { size: 33, totalCw: 100, dataCw: 80, ecCw: 20, maxBytes: 78, align: [6, 26] },
+                { size: 21, totalCw: 26, dataCw: 19, ecCw: 7, blocks: 1, maxBytes: 17, align: [] },
+                { size: 25, totalCw: 44, dataCw: 34, ecCw: 10, blocks: 1, maxBytes: 32, align: [6, 18] },
+                { size: 29, totalCw: 70, dataCw: 55, ecCw: 15, blocks: 1, maxBytes: 53, align: [6, 22] },
+                { size: 33, totalCw: 100, dataCw: 80, ecCw: 20, blocks: 1, maxBytes: 78, align: [6, 26] },
+                { size: 37, totalCw: 134, dataCw: 108, ecCw: 26, blocks: 1, maxBytes: 106, align: [6, 30] },
+                { size: 41, totalCw: 172, dataCw: 136, ecCw: 18, blocks: 2, maxBytes: 134, align: [6, 34] },
             ];
             const GF_EXP = new Uint8Array(512);
             const GF_LOG = new Uint8Array(256);
@@ -141,7 +143,7 @@
             function buildMatrix(text) {
                 const bytes = encodeBytes(text);
                 let ver = 0;
-                for (let v = 1; v <= 4; v++) {
+                for (let v = 1; v <= 6; v++) {
                     if (bytes.length <= VERSIONS[v].maxBytes) { ver = v; break; }
                 }
                 if (!ver) return null;
@@ -169,8 +171,26 @@
                     dataCw.push(padBytes[padIdx % 2]);
                     padIdx++;
                 }
-                const ecCw = rsComputeEc(dataCw, spec.ecCw);
-                const allCw = dataCw.concat(Array.from(ecCw));
+                const allCw = [];
+                if (spec.blocks === 1) {
+                    const ecCw = rsComputeEc(dataCw, spec.ecCw);
+                    allCw.push(...dataCw, ...Array.from(ecCw));
+                } else {
+                    const blockDataSize = spec.dataCw / spec.blocks;
+                    const dataBlocks = [];
+                    const ecBlocks = [];
+                    for (let b = 0; b < spec.blocks; b++) {
+                        const slice = dataCw.slice(b * blockDataSize, (b + 1) * blockDataSize);
+                        dataBlocks.push(slice);
+                        ecBlocks.push(Array.from(rsComputeEc(slice, spec.ecCw)));
+                    }
+                    for (let i = 0; i < blockDataSize; i++) {
+                        for (let b = 0; b < spec.blocks; b++) allCw.push(dataBlocks[b][i]);
+                    }
+                    for (let i = 0; i < spec.ecCw; i++) {
+                        for (let b = 0; b < spec.blocks; b++) allCw.push(ecBlocks[b][i]);
+                    }
+                }
                 const allBits = [];
                 for (const cw of allCw) {
                     for (let i = 7; i >= 0; i--) allBits.push((cw >> i) & 1);

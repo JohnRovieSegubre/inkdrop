@@ -1699,3 +1699,6 @@ module.exports = {
 	refitPdfForPaper,
 	formatPaymentReference,
 };
+
+// Phase 2 roadmap: sandboxed LibreOffice conversion for .docx/.pptx/.odt/.rtf gated behind True-to-Paper Preview confirmation.
+// Explicitly skipped for now: .pages, .html, and raw .xlsx.

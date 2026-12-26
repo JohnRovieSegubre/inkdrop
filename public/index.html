@@ -85,7 +85,6 @@
         </section>
         <p id="trust-copy" class="trust-note">
             Files are deleted automatically right after printing (or when your code expires). Prices include transparent stepped rates and tax shown before payment.
-            <a href="/placard.html" class="placard-link">Printable QR placard</a>
         </p>
     </div>
 
@@ -235,6 +234,8 @@
         const officeRetryBtn = document.getElementById('office-retry-btn');
         const OFFICE_EXT_RE = /\.(docx?|xlsx?|pptx?|odt|rtf|pages|numbers|key)$/i;
 
+        // Phase 2 LibreOffice conversion (.docx/.pptx/.odt/.rtf) will be gated behind True-to-Paper Preview confirmation.
+        // Explicitly skipped for now: .pages, .html, raw .xlsx.
         function checkOfficeFile(file) {
             if (file && OFFICE_EXT_RE.test(file.name || '')) {
                 officeGuideBox.hidden = false;
@@ -872,10 +873,63 @@
             })
             .catch(() => {});
 
+        const ACTIVE_JOB_STORAGE_KEY = 'inkdrop_active_job';
+        function saveActiveJobToSession(job) {
+            try {
+                if (job && job.printCode) {
+                    sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, JSON.stringify({
+                        printCode: job.printCode,
+                        numPages: job.numPages || 1,
+                        originalName: job.originalName || 'document.pdf',
+                        previewToken: job.previewToken || null,
+                        expiresAt: Date.now() + (jobTtlMinutes * 60 * 1000),
+                    }));
+                }
+            } catch (_) {}
+        }
+        function clearActiveJobSession() {
+            try { sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY); } catch (_) {}
+        }
+        function restoreActiveJobFromSession() {
+            try {
+                const raw = sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+                if (!raw) return;
+                const saved = JSON.parse(raw);
+                if (!saved || !saved.printCode || (saved.expiresAt && Date.now() >= saved.expiresAt)) {
+                    clearActiveJobSession();
+                    return;
+                }
+                const remainingMins = saved.expiresAt ? Math.max(1, Math.ceil((saved.expiresAt - Date.now()) / 60000)) : jobTtlMinutes;
+                currentUpload = {
+                    printCode: saved.printCode,
+                    numPages: saved.numPages || 1,
+                    originalName: saved.originalName || 'document.pdf',
+                    previewToken: saved.previewToken || null,
+                };
+                printCodeDisplay.textContent = currentUpload.printCode;
+                uploadedFilenameDisplay.textContent = currentUpload.originalName;
+                pagesCountDisplay.textContent = currentUpload.numPages ?? '—';
+                if (Number.isInteger(currentUpload.numPages) && currentUpload.numPages > 0) {
+                    estPagesInput.value = String(currentUpload.numPages);
+                    updatePriceEstimate();
+                }
+                resetExpressState();
+                updateExpressQuote();
+                refreshPaperPreview();
+                startExpiryCountdown(remainingMins);
+                uploadContainer.hidden = true;
+                resultContainer.hidden = false;
+            } catch (_) {
+                clearActiveJobSession();
+            }
+        }
+
         startPrinterPolling();
+        restoreActiveJobFromSession();
 
         uploadAnotherButton.addEventListener('click', () => {
             clearExpiryCountdown();
+            clearActiveJobSession();
             copyFeedback.textContent = '';
             currentUpload = null;
             resetExpressState();
@@ -950,6 +1004,7 @@
                 updateExpressQuote();
                 refreshPaperPreview();
                 copyFeedback.textContent = '';
+                saveActiveJobToSession(currentUpload);
                 startExpiryCountdown(jobTtlMinutes);
 
                 uploadContainer.hidden = true;

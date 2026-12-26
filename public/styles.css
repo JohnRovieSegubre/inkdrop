@@ -134,7 +134,7 @@ button, input, select, textarea {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--brand-orange);
+  color: #c2410c;
 }
 
 .brand-subtitle-muted {
@@ -188,7 +188,7 @@ button, input, select, textarea {
 }
 
 .hint-muted {
-  color: var(--gray-400);
+  color: var(--gray-600);
   font-weight: 400;
 }
 
