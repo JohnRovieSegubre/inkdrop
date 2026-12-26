@@ -474,13 +474,19 @@
             }
         }
 
-        function resetExpressState() {
+        function resetExpressState(preferred) {
             appliedVoucher = null;
             activePaymentIntentId = null;
-            expCopiesInput.value = '1';
-            expColorSelect.value = 'bw';
-            expPaperSelect.value = 'letter';
-            expDuplexCheck.checked = false;
+            const totalPages = currentUpload ? (currentUpload.numPages || 1) : 1;
+            const prefCopies = preferred && Number.isInteger(preferred.copies) && preferred.copies >= 1 && preferred.copies <= 99
+                ? String(preferred.copies) : '1';
+            const prefColor = preferred && preferred.isColor ? 'color' : 'bw';
+            const prefPaper = preferred && preferred.paperSize === 'legal' ? 'legal' : 'letter';
+            const prefDuplex = Boolean(preferred && preferred.isDuplex) && totalPages > 1;
+            expCopiesInput.value = prefCopies;
+            expColorSelect.value = prefColor;
+            expPaperSelect.value = prefPaper;
+            expDuplexCheck.checked = prefDuplex;
             expVoucherInput.value = '';
             expVoucherStatus.textContent = '';
             expVoucherStatus.className = 'hint';
@@ -637,6 +643,7 @@
                 expReceiptLink.hidden = false;
             }
             clearExpiryCountdown();
+            clearActiveJobSession();
         }
 
         expPayPrintBtn.addEventListener('click', async () => {
@@ -733,6 +740,20 @@
         let copyFeedbackTimer = null;
         let printerPollTimer = null;
 
+        function humanizePrinterReason(raw) {
+            const s = String(raw || '').toLowerCase();
+            if (!s) return 'Needs attention';
+            if (s.includes('media-jam') || s.includes('jam')) return 'Paper jam — waiting for staff';
+            if (s.includes('media-empty') || s.includes('out of paper') || s.includes('no paper')) return 'Out of paper — waiting for refill';
+            if (s.includes('toner-empty') || s.includes('marker-supply-empty') || s.includes('ink')) return 'Out of toner/ink — waiting for replacement';
+            if (s.includes('cover-open') || s.includes('door-open')) return 'Printer cover is open';
+            if (s.includes('output-area-full')) return 'Output tray is full';
+            if (s.includes('offline-report') || s.includes('offline') || s.includes('unreachable') || s.includes('econnrefused')) return 'Printer is currently offline';
+            if (s.includes('paused') || s.includes('stopped')) return 'Printer is paused for service';
+            if (s.includes('timeout') || s.includes('timed out') || s.includes('abort')) return 'Printer timed out';
+            return String(raw);
+        }
+
         function setPrinterPill(kind, text) {
             printerStatusPill.className = `status-pill ${kind}`;
             printerStatusText.textContent = text;
@@ -750,8 +771,8 @@
                     setPrinterPill('status-ok', modeLabel);
                 } else {
                     const reason = Array.isArray(data.fatalReasons) && data.fatalReasons.length > 0
-                        ? data.fatalReasons.join(', ')
-                        : (data.error || 'Needs attention');
+                        ? data.fatalReasons.map(humanizePrinterReason).join('; ')
+                        : humanizePrinterReason(data.error || 'Needs attention');
                     setPrinterPill('status-err', `Printer Unavailable (${reason})`);
                 }
             } catch (_) {
@@ -801,6 +822,7 @@
                     expiryHint.textContent = 'This print code has expired. Please upload your file again.';
                     clearInterval(expiryTimer);
                     expiryTimer = null;
+                    clearActiveJobSession();
                     return;
                 }
                 expiryHint.textContent = `Code expires in ${formatRemaining(remaining)}`;
@@ -882,6 +904,7 @@
                         numPages: job.numPages || 1,
                         originalName: job.originalName || 'document.pdf',
                         previewToken: job.previewToken || null,
+                        preferredOptions: job.preferredOptions || null,
                         expiresAt: Date.now() + (jobTtlMinutes * 60 * 1000),
                     }));
                 }
@@ -905,6 +928,7 @@
                     numPages: saved.numPages || 1,
                     originalName: saved.originalName || 'document.pdf',
                     previewToken: saved.previewToken || null,
+                    preferredOptions: saved.preferredOptions || null,
                 };
                 printCodeDisplay.textContent = currentUpload.printCode;
                 uploadedFilenameDisplay.textContent = currentUpload.originalName;
@@ -913,7 +937,7 @@
                     estPagesInput.value = String(currentUpload.numPages);
                     updatePriceEstimate();
                 }
-                resetExpressState();
+                resetExpressState(currentUpload.preferredOptions);
                 updateExpressQuote();
                 refreshPaperPreview();
                 startExpiryCountdown(remainingMins);
@@ -987,11 +1011,18 @@
                     throw new Error(result.error || 'Server responded with an error.');
                 }
 
+                const preferredOptions = {
+                    copies: parseInt(estCopiesInput.value, 10) || 1,
+                    isColor: estColorSelect.value === 'color',
+                    paperSize: estPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                    isDuplex: estDuplexCheck.checked,
+                };
                 currentUpload = {
                     printCode: result.printCode,
                     numPages: result.numPages || 1,
                     originalName: result.originalName || file.name,
                     previewToken: result.previewToken || null,
+                    preferredOptions,
                 };
                 printCodeDisplay.textContent = result.printCode;
                 uploadedFilenameDisplay.textContent = currentUpload.originalName;
@@ -1000,7 +1031,7 @@
                     estPagesInput.value = String(result.numPages);
                     updatePriceEstimate();
                 }
-                resetExpressState();
+                resetExpressState(preferredOptions);
                 updateExpressQuote();
                 refreshPaperPreview();
                 copyFeedback.textContent = '';
