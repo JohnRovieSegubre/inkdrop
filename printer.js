@@ -7,7 +7,18 @@ const net = require('node:net');
 // IPP version & operation IDs (RFC 8010 / 8011)
 const IPP_OP_PRINT_JOB = 0x0002;
 const IPP_OP_VALIDATE_JOB = 0x0004;
+const IPP_OP_GET_JOB_ATTRIBUTES = 0x0009;
 const IPP_OP_GET_PRINTER_ATTRIBUTES = 0x000b;
+
+const IPP_JOB_STATES = {
+	3: 'pending',
+	4: 'pending-held',
+	5: 'processing',
+	6: 'processing-stopped',
+	7: 'canceled',
+	8: 'aborted',
+	9: 'completed',
+};
 
 // Delimiter tags
 const TAG_OPERATION_ATTRIBUTES = 0x01;
@@ -336,6 +347,11 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 			'printer-state-reasons',
 			'printer-is-accepting-jobs',
 			'document-format-supported',
+			'sides-supported',
+			'media-supported',
+			'color-supported',
+			'print-color-mode-supported',
+			'copies-supported',
 		]),
 	];
 	const res = await sendIppWithFallback(
@@ -357,6 +373,26 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 	const documentFormats = Array.isArray(rawFormats) ? rawFormats : (rawFormats ? [rawFormats] : []);
 	const pdfSupported = documentFormats.length === 0
 		|| documentFormats.some((f) => String(f).toLowerCase() === 'application/pdf');
+	const toArr = (v) => (Array.isArray(v) ? v : (v !== undefined && v !== null ? [v] : []));
+	const sidesSupported = toArr(p['sides-supported']).map(String);
+	const mediaSupported = toArr(p['media-supported']).map(String);
+	const colorModesSupported = toArr(p['print-color-mode-supported']).map(String);
+	const colorSupportedAttr = p['color-supported'];
+	const duplexSupported = sidesSupported.length === 0
+		|| sidesSupported.some((s) => s === 'two-sided-long-edge' || s === 'two-sided-short-edge');
+	const legalSupported = mediaSupported.length === 0
+		|| mediaSupported.some((m) => String(m).toLowerCase().includes('legal'));
+	const colorSupported = colorSupportedAttr !== undefined
+		? Boolean(colorSupportedAttr)
+		: (colorModesSupported.length === 0 || colorModesSupported.some((m) => String(m).toLowerCase() === 'color'));
+	const capabilities = {
+		duplexSupported,
+		legalSupported,
+		colorSupported,
+		sidesSupported,
+		mediaSupported,
+		colorModesSupported,
+	};
 	const ready = state !== 5 && accepting && fatal.length === 0 && pdfSupported;
 	return {
 		ready,
@@ -367,6 +403,7 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 		fatalReasons: fatal,
 		documentFormats,
 		pdfSupported,
+		capabilities,
 		reason: !pdfSupported ? 'Printer does not advertise application/pdf support' : undefined,
 	};
 }
@@ -453,10 +490,127 @@ async function sendPrintJob(pdfBuffer, { jobName = 'InkDrop Job', printOptions =
 	throw new Error(`Unsupported PRINTER_MODE: "${cfg.mode}". Use simulate, ipp, or pjl.`);
 }
 
+async function validatePrintJob({ jobName = 'InkDrop Job', printOptions = {} } = {}, cfg = getPrinterConfig()) {
+	if (cfg.mode === 'simulate') {
+		return { valid: true, protocol: 'simulate', simulated: true };
+	}
+	if (cfg.mode === 'pjl') {
+		const probe = await probeTcpPort(cfg.ip, cfg.port, 3000);
+		return {
+			valid: probe.ok,
+			protocol: 'pjl',
+			reason: probe.ok ? undefined : `Cannot reach PJL printer at ${cfg.ip}:${cfg.port} (${probe.error})`,
+		};
+	}
+	if (cfg.mode !== 'ipp') {
+		return { valid: false, protocol: cfg.mode, reason: `Unsupported PRINTER_MODE: ${cfg.mode}` };
+	}
+	const ippOpts = mapPrintOptionsToIpp(printOptions);
+	const opAttrs = [
+		encodeAttr(TAG_CHARSET, 'attributes-charset', 'utf-8'),
+		encodeAttr(TAG_NATURAL_LANGUAGE, 'attributes-natural-language', 'en'),
+		encodeAttr(TAG_URI, 'printer-uri', cfg.uri),
+		encodeAttr(TAG_NAME_WITHOUT_LANG, 'requesting-user-name', 'inkdrop'),
+		encodeAttr(TAG_NAME_WITHOUT_LANG, 'job-name', String(jobName).slice(0, 80)),
+		encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format', 'application/pdf'),
+	];
+	const jobAttrs = [
+		encodeAttr(TAG_INTEGER, 'copies', ippOpts.copies),
+		encodeAttr(TAG_KEYWORD, 'sides', ippOpts.sides),
+		encodeAttr(TAG_KEYWORD, 'media', ippOpts.media),
+		encodeAttr(TAG_KEYWORD, 'print-color-mode', ippOpts.colorMode),
+	];
+	const res = await sendIppWithFallback(
+		cfg.uri,
+		{
+			operationId: IPP_OP_VALIDATE_JOB,
+			requestId: (Math.floor(Date.now()) % 0x7ffffffe) + 1,
+			operationAttributes: opAttrs,
+			jobAttributes: jobAttrs,
+		},
+		{ timeoutMs: 6000, allowInsecureTls: cfg.allowInsecureTls }
+	);
+	return {
+		valid: res.ok,
+		protocol: 'ipp',
+		statusCode: res.statusCode,
+		substituted: res.statusCode === 0x0001 || res.statusCode === 0x0002,
+		unsupportedAttributes: res.attributes.unsupported || {},
+		reason: res.ok ? undefined : `Printer rejected IPP Validate-Job with status 0x${res.statusCode.toString(16)}`,
+	};
+}
+
+async function getJobAttributes(jobId, cfg = getPrinterConfig()) {
+	const numericJobId = parseInt(jobId, 10);
+	if (!Number.isInteger(numericJobId) || numericJobId < 1) {
+		throw new Error('jobId must be a positive integer.');
+	}
+	if (cfg.mode === 'simulate') {
+		return {
+			ok: true,
+			protocol: 'simulate',
+			simulated: true,
+			jobId: numericJobId,
+			jobState: 9,
+			jobStateName: IPP_JOB_STATES[9],
+			jobStateReasons: ['job-completed-successfully'],
+		};
+	}
+	if (cfg.mode !== 'ipp') {
+		throw new Error(`getJobAttributes is only supported in ipp or simulate mode (got "${cfg.mode}").`);
+	}
+	const opAttrs = [
+		encodeAttr(TAG_CHARSET, 'attributes-charset', 'utf-8'),
+		encodeAttr(TAG_NATURAL_LANGUAGE, 'attributes-natural-language', 'en'),
+		encodeAttr(TAG_URI, 'printer-uri', cfg.uri),
+		encodeAttr(TAG_INTEGER, 'job-id', numericJobId),
+		encodeAttr(TAG_NAME_WITHOUT_LANG, 'requesting-user-name', 'inkdrop'),
+		...encode1setOfKeyword('requested-attributes', [
+			'job-id',
+			'job-state',
+			'job-state-reasons',
+			'job-impressions-completed',
+		]),
+	];
+	const res = await sendIppWithFallback(
+		cfg.uri,
+		{
+			operationId: IPP_OP_GET_JOB_ATTRIBUTES,
+			requestId: (Math.floor(Date.now()) % 0x7ffffffe) + 1,
+			operationAttributes: opAttrs,
+		},
+		{ timeoutMs: 5000, allowInsecureTls: cfg.allowInsecureTls }
+	);
+	if (!res.ok) {
+		return {
+			ok: false,
+			protocol: 'ipp',
+			jobId: numericJobId,
+			statusCode: res.statusCode,
+			reason: `IPP Get-Job-Attributes failed with status 0x${res.statusCode.toString(16)}`,
+		};
+	}
+	const j = res.attributes.job || {};
+	const jobState = j['job-state'] ?? null;
+	const rawReasons = j['job-state-reasons'];
+	const jobStateReasons = Array.isArray(rawReasons) ? rawReasons : (rawReasons ? [rawReasons] : []);
+	return {
+		ok: true,
+		protocol: 'ipp',
+		jobId: j['job-id'] ?? numericJobId,
+		jobState,
+		jobStateName: IPP_JOB_STATES[jobState] || 'unknown',
+		jobStateReasons,
+		impressionsCompleted: j['job-impressions-completed'] ?? null,
+	};
+}
+
 module.exports = {
 	IPP_OP_PRINT_JOB,
 	IPP_OP_VALIDATE_JOB,
+	IPP_OP_GET_JOB_ATTRIBUTES,
 	IPP_OP_GET_PRINTER_ATTRIBUTES,
+	IPP_JOB_STATES,
 	TAG_CHARSET,
 	TAG_NATURAL_LANGUAGE,
 	TAG_URI,
@@ -473,5 +627,7 @@ module.exports = {
 	mapPrintOptionsToIpp,
 	getPrinterConfig,
 	checkPrinterReady,
+	validatePrintJob,
+	getJobAttributes,
 	sendPrintJob,
 };

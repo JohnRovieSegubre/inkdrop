@@ -559,6 +559,8 @@ describe('InkDrop HTTP endpoints', () => {
 describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 	const http = require('node:http');
 	const {
+		IPP_OP_VALIDATE_JOB,
+		IPP_OP_GET_JOB_ATTRIBUTES,
 		IPP_OP_GET_PRINTER_ATTRIBUTES,
 		IPP_OP_PRINT_JOB,
 		TAG_ENUM,
@@ -569,6 +571,8 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		parseIppResponse,
 		buildPjlJob,
 		checkPrinterReady,
+		validatePrintJob,
+		getJobAttributes,
 		sendPrintJob,
 	} = require('../printer');
 
@@ -768,5 +772,106 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		}
 		const down = await checkPrinterReady({ mode: 'pjl', ip: '127.0.0.1', port: openPort });
 		assert.equal(down.ready, false);
+	});
+
+	it('parses printer capabilities and executes IPP Validate-Job (0x0004) and Get-Job-Attributes (0x0009)', async () => {
+		const { TAG_MIME_MEDIA_TYPE } = require('../printer');
+		let rejectValidate = false;
+		const opsSeen = [];
+		const mockIpp = http.createServer((req, res) => {
+			const chunks = [];
+			req.on('data', (c) => chunks.push(c));
+			req.on('end', () => {
+				const buf = Buffer.concat(chunks);
+				const opId = buf.readUInt16BE(2);
+				opsSeen.push(opId);
+
+				if (opId === IPP_OP_GET_PRINTER_ATTRIBUTES) {
+					const reply = Buffer.concat([
+						Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+						Buffer.from([0x01]),
+						Buffer.from([0x04]),
+						encodeAttr(TAG_ENUM, 'printer-state', 3),
+						encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+						encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'none'),
+						encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format-supported', 'application/pdf'),
+						encodeAttr(TAG_KEYWORD, 'sides-supported', 'one-sided'),
+						encodeAttr(TAG_KEYWORD, 'sides-supported', 'two-sided-long-edge'),
+						encodeAttr(TAG_KEYWORD, 'media-supported', 'na_letter_8.5x11in'),
+						encodeAttr(TAG_BOOLEAN, 'color-supported', false),
+						Buffer.from([0x03]),
+					]);
+					res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+					return res.end(reply);
+				}
+
+				if (opId === IPP_OP_VALIDATE_JOB) {
+					const statusHi = rejectValidate ? 0x04 : 0x00;
+					const statusLo = rejectValidate ? 0x0b : 0x00; // 0x040b client-error-attributes-or-values-not-supported
+					const reply = Buffer.concat([
+						Buffer.from([0x02, 0x00, statusHi, statusLo, 0x00, 0x00, 0x00, 0x01]),
+						Buffer.from([0x01]),
+						...(rejectValidate ? [Buffer.from([0x05]), encodeAttr(TAG_KEYWORD, 'print-color-mode', 'color')] : []),
+						Buffer.from([0x03]),
+					]);
+					res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+					return res.end(reply);
+				}
+
+				if (opId === IPP_OP_GET_JOB_ATTRIBUTES) {
+					const reply = Buffer.concat([
+						Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+						Buffer.from([0x01]),
+						Buffer.from([0x02]),
+						encodeAttr(TAG_INTEGER, 'job-id', 77),
+						encodeAttr(TAG_ENUM, 'job-state', 9),
+						encodeAttr(TAG_KEYWORD, 'job-state-reasons', 'job-completed-successfully'),
+						encodeAttr(TAG_INTEGER, 'job-impressions-completed', 4),
+						Buffer.from([0x03]),
+					]);
+					res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+					return res.end(reply);
+				}
+
+				res.writeHead(400);
+				res.end();
+			});
+		});
+
+		await new Promise((resolve) => mockIpp.listen(0, '127.0.0.1', resolve));
+		try {
+			const port = mockIpp.address().port;
+			const cfg = { mode: 'ipp', ip: '127.0.0.1', port, uri: `ipp://127.0.0.1:${port}/ipp/print`, allowInsecureTls: false };
+
+			const status = await checkPrinterReady(cfg);
+			assert.equal(status.ready, true);
+			assert.equal(status.capabilities.duplexSupported, true);
+			assert.equal(status.capabilities.legalSupported, false);
+			assert.equal(status.capabilities.colorSupported, false);
+
+			const okVal = await validatePrintJob({ jobName: 'doc.pdf', printOptions: { copies: 1, paperSize: 'Letter', duplex: 'DuplexNoTumble', color: 'monochrome' } }, cfg);
+			assert.equal(okVal.valid, true);
+
+			rejectValidate = true;
+			const badVal = await validatePrintJob({ jobName: 'doc.pdf', printOptions: { copies: 1, paperSize: 'Letter', duplex: 'None', color: 'color' } }, cfg);
+			assert.equal(badVal.valid, false);
+			assert.equal(badVal.unsupportedAttributes['print-color-mode'], 'color');
+
+			const job = await getJobAttributes(77, cfg);
+			assert.equal(job.ok, true);
+			assert.equal(job.jobState, 9);
+			assert.equal(job.jobStateName, 'completed');
+			assert.equal(job.impressionsCompleted, 4);
+			assert.deepEqual(job.jobStateReasons, ['job-completed-successfully']);
+
+			assert.deepEqual(opsSeen, [
+				IPP_OP_GET_PRINTER_ATTRIBUTES,
+				IPP_OP_VALIDATE_JOB,
+				IPP_OP_VALIDATE_JOB,
+				IPP_OP_GET_JOB_ATTRIBUTES,
+			]);
+		} finally {
+			await new Promise((resolve) => mockIpp.close(resolve));
+		}
 	});
 });

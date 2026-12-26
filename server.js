@@ -22,7 +22,7 @@ const express = require('express');
 const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
-const { getPrinterConfig, checkPrinterReady, sendPrintJob } = require('./printer');
+const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
 
 const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
 function hasRealStripeSecretKey() {
@@ -883,6 +883,17 @@ app.post('/print', async (req, res) => {
 			duplex: isDuplex === 'true' && job.numPages > 1 ? 'DuplexNoTumble' : 'None',
 			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
+
+		// Pre-flight IPP Validate-Job (0x0004) in IPP mode before submitting document bytes
+		if (getPrinterConfig().mode === 'ipp') {
+			const validation = await validatePrintJob({
+				jobName: job.originalName || job.filename,
+				printOptions,
+			});
+			if (!validation.valid) {
+				throw new Error(validation.reason || 'Printer rejected requested print options.');
+			}
+		}
 
 		// Send PDF + printOptions via IPP (primary), PJL/9100 (fallback), or simulate
 		let pdfBuffer = fs.readFileSync(filePath);
