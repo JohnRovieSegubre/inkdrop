@@ -717,8 +717,8 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		const httpsSvg = QR.renderSvg('https://print.inkdrop-kiosk.example.com/');
 		assert.ok(httpsSvg && httpsSvg.startsWith('<svg '), 'HTTPS URL should render a valid QR SVG');
 
-		const tooLong = QR.renderSvg('https://example.com/' + 'a'.repeat(90));
-		assert.equal(tooLong, null, 'URLs exceeding V4 EC-L byte capacity should return null for text fallback');
+		const tooLong = QR.renderSvg('https://example.com/' + 'a'.repeat(130));
+		assert.equal(tooLong, null, 'URLs exceeding V6 EC-L byte capacity should return null for text fallback');
 	});
 
 	it('marks printer not ready on offline-report reason or missing application/pdf support', async () => {
@@ -1507,6 +1507,36 @@ describe('Walk-Up UX Fixes, Off-Hours Recovery & QR Capacity', () => {
 		const longUrl = 'https://kiosk.inkdrop.ca/?venue=fort-simpson-nahanni-visitor-centre&source=lobby-table-tent&campaign=pilot-2026-q1&ref=01';
 		assert.ok(longUrl.length > 78 && longUrl.length <= 134, `unexpected test URL length: ${longUrl.length}`);
 		const svg = QR.renderSvg(longUrl);
+		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
+		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
+	});
+});
+
+describe('PR #9/#10 QA Blocker Fixes', () => {
+	it('persists tier1Edits on post-Stripe re-read, uses edited.pageCount for receipt/metrics/duplex, and prunes previewLimiter (15m window)', () => {
+		const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+		const dbSrc = fs.readFileSync(path.join(__dirname, '..', 'db.js'), 'utf8');
+		assert.match(serverSrc, /latestCodes\[rawCode\]\.tier1Edits\s*=\s*tier1Edits;/);
+		assert.match(serverSrc, /let printedPageCount = Number\(job\.numPages\) \|\| 1;/);
+		assert.match(serverSrc, /printedPageCount = edited\.pageCount;/);
+		assert.match(serverSrc, /if \(printedPageCount <= 1 && printOptions\.duplex !== 'None'\)/);
+		assert.match(serverSrc, /numPages:\s*printedPageCount,/);
+		assert.match(serverSrc, /const PREVIEW_RATE_WINDOW_MS = 15 \* 60 \* 1000;/);
+		assert.match(serverSrc, /previewLimiter\.prune\(\);/);
+		const altMatches = dbSrc.match(/ALTER TABLE jobs ADD COLUMN preview_token TEXT/g) || [];
+		assert.equal(altMatches.length, 1, 'duplicate ALTER TABLE preview_token found in db.js');
+		const tierMatches = dbSrc.match(/ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT/g) || [];
+		assert.equal(tierMatches.length, 1, 'duplicate ALTER TABLE tier1_edits_json found in db.js');
+	});
+
+	it('upgrades kiosk.html inline receipt QR encoder to Versions 1-6 (134 bytes EC-L)', () => {
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		const qrMatch = kioskHtml.match(/(const QR = \(\(\) => \{[\s\S]*?\}\)\(\);)/);
+		assert.ok(qrMatch, 'QR IIFE missing from kiosk.html');
+		const QR = new Function(`${qrMatch[1]}; return QR;`)();
+		const longReceiptUrl = 'https://kiosk.inkdrop.ca/receipt/PI_3QXYZ1234567890ABCDEFGH?venue=fort-simpson-nahanni-visitor-centre&ref=01';
+		assert.ok(longReceiptUrl.length > 78 && longReceiptUrl.length <= 134);
+		const svg = QR.renderSvg(longReceiptUrl);
 		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
 		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
 	});

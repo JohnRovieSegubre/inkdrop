@@ -68,9 +68,6 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
-
-	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
-	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT'); } catch (_) {}
 
 	function rowToJob(row) {

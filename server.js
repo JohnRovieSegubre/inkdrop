@@ -366,35 +366,36 @@ const upload = multer({
 
 // simple in-memory sliding-window rate limiters (per IP / 5 min)
 const RATE_WINDOW_MS = 5 * 60 * 1000;
-function createRateLimiter(maxHits) {
+function createRateLimiter(maxHits, windowMs = RATE_WINDOW_MS) {
 	const hitsMap = new Map();
 	return {
 		prune() {
 			const now = Date.now();
 			for (const [ip, hits] of hitsMap.entries()) {
-				const recent = hits.filter((ts) => now - ts < RATE_WINDOW_MS);
+				const recent = hits.filter((ts) => now - ts < windowMs);
 				if (recent.length === 0) hitsMap.delete(ip);
 				else hitsMap.set(ip, recent);
 			}
 		},
 		isLimited(ip) {
 			const now = Date.now();
-			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < windowMs);
 			if (recent.length === 0) hitsMap.delete(ip);
 			else hitsMap.set(ip, recent);
 			return recent.length >= maxHits;
 		},
 		record(ip) {
 			const now = Date.now();
-			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < windowMs);
 			recent.push(now);
 			hitsMap.set(ip, recent);
 		},
 	};
 }
 
+const PREVIEW_RATE_WINDOW_MS = 15 * 60 * 1000;
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
-const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60);
+const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60, PREVIEW_RATE_WINDOW_MS);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
 
@@ -470,6 +471,7 @@ function unlinkJobFile(job, reason = 'ttl_expired') {
 
 function cleanupExpiredJobs() {
 	lookupLimiter.prune();
+	previewLimiter.prune();
 	uploadLimiter.prune();
 	paymentLimiter.prune();
 	const codes = readCodes();
@@ -1385,6 +1387,7 @@ app.post('/create-payment-intent', async (req, res) => {
 		latestCodes[rawCode].paymentIntentId = paymentIntent.id;
 		latestCodes[rawCode].piAttempt = piAttempt;
 		latestCodes[rawCode].amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		latestCodes[rawCode].tier1Edits = tier1Edits;
 		if (appliedVoucher) latestCodes[rawCode].voucherCode = appliedVoucher.code;
 		writeCodes(latestCodes);
 
@@ -1488,12 +1491,17 @@ app.post('/print', async (req, res) => {
 		if (job.isImage && printOptions.paperSize === 'Legal') {
 			pdfBuffer = await refitPdfForPaper(pdfBuffer, 'legal');
 		}
+		let printedPageCount = Number(job.numPages) || 1;
 		if (job.tier1Edits) {
 			const edited = await applyTier1EditsToPdf(pdfBuffer, {
 				pageRange: job.tier1Edits.pageRange,
 				rotationDeg: job.tier1Edits.rotationDeg,
 			});
 			pdfBuffer = edited.buffer;
+			printedPageCount = edited.pageCount;
+			if (printedPageCount <= 1 && printOptions.duplex !== 'None') {
+				printOptions.duplex = 'None';
+			}
 		}
 		const printResult = await sendPrintJob(pdfBuffer, {
 			jobName: job.originalName || job.filename,
@@ -1515,7 +1523,7 @@ app.post('/print', async (req, res) => {
 		unlinkJobFile(job, 'printed');
 		const receiptPayload = {
 			ref: verifiedPaymentRef,
-			numPages: job.numPages,
+			numPages: printedPageCount,
 			copies: printOptions.copies,
 			isColor: printOptions.color === 'color',
 			paperSize: printOptions.paperSize.toLowerCase(),
