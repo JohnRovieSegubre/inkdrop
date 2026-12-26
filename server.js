@@ -24,6 +24,16 @@ const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
 const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
 const { createStore } = require('./db');
+const {
+	generatePreviewToken,
+	timingSafeTokenMatch,
+	normalizeRotation,
+	normalizeFitMode,
+	normalizeOrientation,
+	parsePageRange,
+	renderPdfPagePreview,
+	applyTier1EditsToPdf,
+} = require('./preview');
 const { collectTelemetry, createHeartbeatDispatcher } = require('./telemetry');
 
 const MOCK_PAYMENTS = process.env.MOCK_PAYMENTS === 'true';
@@ -384,6 +394,7 @@ function createRateLimiter(maxHits) {
 }
 
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
+const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
 
@@ -980,22 +991,80 @@ app.post('/upload', (req, res, next) => {
 		writtenFilePath = path.join(uploadsDir, uniqueFilename);
 		fs.writeFileSync(writtenFilePath, pdfBuffer);
 
+		const previewToken = generatePreviewToken();
 		codes[printCode] = {
 			filename: uniqueFilename,
 			originalName,
 			numPages,
 			isImage,
+			previewToken,
 			createdAt: Date.now(),
 		};
 		writeCodes(codes);
 
-		res.json({ printCode, numPages, originalName, isImage });
+		res.json({ printCode, numPages, originalName, isImage, previewToken });
 	} catch (err) {
 		if (writtenFilePath) {
 			try { if (fs.existsSync(writtenFilePath)) fs.unlinkSync(writtenFilePath); } catch (_) {}
 		}
 		console.error('Error processing upload:', err);
 		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
+	}
+});
+
+
+// GET /preview/:code/:page -> token-scoped, rate-limited, no-store PNG preview of one page
+app.get('/preview/:code/:page', async (req, res) => {
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (previewLimiter.isLimited(clientIp)) {
+		return res.status(429).json({ error: 'Too many preview requests. Please wait a moment and try again.' });
+	}
+	previewLimiter.record(clientIp);
+
+	const rawCode = String(req.params.code || '').trim();
+	const pageNum = parseInt(req.params.page, 10);
+	const providedToken = String(req.query.token || req.headers['x-inkdrop-preview-token'] || '').trim();
+
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Invalid print code.' });
+	}
+	const codes = readCodes();
+	const job = codes[rawCode];
+	if (!job) {
+		return res.status(404).json({ error: 'Print job not found or expired.' });
+	}
+	if (!timingSafeTokenMatch(job.previewToken, providedToken)) {
+		return res.status(403).json({ error: 'Invalid or missing preview token.' });
+	}
+	if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > job.numPages) {
+		return res.status(400).json({ error: `Page must be between 1 and ${job.numPages}.` });
+	}
+
+	const filePath = path.join(uploadsDir, path.basename(job.filename || ''));
+	if (!fs.existsSync(filePath)) {
+		return res.status(404).json({ error: 'Print file is no longer available.' });
+	}
+
+	try {
+		const pngBuf = await renderPdfPagePreview({
+			filePath,
+			pageNumber: pageNum,
+			totalPages: job.numPages,
+			rotationDeg: normalizeRotation(req.query.rot),
+			fitMode: normalizeFitMode(req.query.fit),
+			orientation: normalizeOrientation(req.query.orient),
+			paperSize: req.query.paper === 'legal' ? 'legal' : 'letter',
+		});
+		res.set({
+			'Content-Type': 'image/png',
+			'Cache-Control': 'no-store, private, max-age=0',
+			'Pragma': 'no-cache',
+			'X-Content-Type-Options': 'nosniff',
+		});
+		return res.send(pngBuf);
+	} catch (err) {
+		console.error('Preview render error:', err.message);
+		return res.status(500).json({ error: 'Could not render page preview.' });
 	}
 });
 
@@ -1114,12 +1183,31 @@ app.post('/create-payment-intent', async (req, res) => {
 		}
 	}
 
+	const rawPageRange = req.body?.pageRange ?? 'all';
+	const parsedRange = parsePageRange(rawPageRange, job.numPages);
+	if (!parsedRange.valid) {
+		return res.status(400).json({ error: parsedRange.error });
+	}
+	const rotationDeg = normalizeRotation(req.body?.rotationDeg);
+	const fitMode = normalizeFitMode(req.body?.fitMode);
+	const orientation = normalizeOrientation(req.body?.orientation);
+	const previewConfirmed = Boolean(req.body?.previewConfirmed);
+	const tier1Edits = {
+		pageRange: parsedRange.normalized,
+		selectedPageCount: parsedRange.pageCount,
+		rotationDeg,
+		fitMode,
+		orientation,
+		previewConfirmed,
+	};
+	job.tier1Edits = tier1Edits;
+
 	const breakdown = calculateAmountCents({
-		numPages: job.numPages,
+		numPages: parsedRange.pageCount,
 		copies,
 		isColor,
 		paperSize,
-		isDuplex: requestedDuplex,
+		isDuplex: requestedDuplex && parsedRange.pageCount > 1,
 		voucher: appliedVoucher,
 	});
 	const { subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
@@ -1377,6 +1465,13 @@ app.post('/print', async (req, res) => {
 		let pdfBuffer = fs.readFileSync(filePath);
 		if (job.isImage && printOptions.paperSize === 'Legal') {
 			pdfBuffer = await refitPdfForPaper(pdfBuffer, 'legal');
+		}
+		if (job.tier1Edits) {
+			const edited = await applyTier1EditsToPdf(pdfBuffer, {
+				pageRange: job.tier1Edits.pageRange,
+				rotationDeg: job.tier1Edits.rotationDeg,
+			});
+			pdfBuffer = edited.buffer;
 		}
 		const printResult = await sendPrintJob(pdfBuffer, {
 			jobName: job.originalName || job.filename,
