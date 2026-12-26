@@ -175,6 +175,51 @@ if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 const PRINT_CODES_FILE = process.env.INKDROP_CODES_FILE
 	? path.resolve(process.env.INKDROP_CODES_FILE)
 	: path.join(__dirname, 'print_codes.json');
+const DELETION_AUDIT_FILE = process.env.INKDROP_AUDIT_LOG
+	? path.resolve(process.env.INKDROP_AUDIT_LOG)
+	: path.join(__dirname, 'deletion_audit.jsonl');
+const PILOT_METRICS_FILE = process.env.INKDROP_METRICS_FILE
+	? path.resolve(process.env.INKDROP_METRICS_FILE)
+	: path.join(__dirname, 'pilot_metrics.jsonl');
+
+function appendJsonLine(filePath, record) {
+	try {
+		fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+	} catch (e) {
+		console.warn('Could not append log line:', e.message);
+	}
+}
+
+function recordDeletionAudit(reason, meta = {}) {
+	// Strictly non-PII: never log filenames, original names, IPs, or print codes
+	const entry = {
+		ts: new Date().toISOString(),
+		event: 'file_deleted',
+		reason,
+	};
+	if (typeof meta.bytes === 'number') entry.bytes = meta.bytes;
+	if (typeof meta.ageMinutes === 'number') entry.ageMinutes = meta.ageMinutes;
+	appendJsonLine(DELETION_AUDIT_FILE, entry);
+}
+
+function recordPilotMetric(entry) {
+	// Strictly non-PII operational metrics for Option C pilot tracking
+	appendJsonLine(PILOT_METRICS_FILE, {
+		ts: new Date().toISOString(),
+		...entry,
+	});
+}
+
+function readJsonLines(filePath) {
+	try {
+		if (!fs.existsSync(filePath)) return [];
+		const raw = fs.readFileSync(filePath, 'utf8').trim();
+		if (!raw) return [];
+		return raw.split('\n').map((line) => JSON.parse(line));
+	} catch (_) {
+		return [];
+	}
+}
 
 // pricing from env (stepped 1st-page pricing with safe NaN/invalid guards)
 const pricing = {
@@ -273,14 +318,21 @@ function generateUniquePrintCode(codes) {
 	throw new Error('Could not generate a unique print code.');
 }
 
-function unlinkJobFile(job) {
-	if (!job || !job.filename) return;
+function unlinkJobFile(job, reason = 'ttl_expired') {
+	if (!job || !job.filename) return false;
 	const fp = path.join(uploadsDir, path.basename(job.filename));
 	try {
-		if (fs.existsSync(fp)) fs.unlinkSync(fp);
+		if (fs.existsSync(fp)) {
+			const stat = fs.statSync(fp);
+			fs.unlinkSync(fp);
+			const ageMinutes = Math.max(0, Math.round((Date.now() - stat.mtimeMs) / 60000));
+			recordDeletionAudit(reason, { bytes: stat.size, ageMinutes });
+			return true;
+		}
 	} catch (e) {
 		console.warn('Could not delete expired file:', e.message);
 	}
+	return false;
 }
 
 function cleanupExpiredJobs() {
@@ -310,7 +362,7 @@ function cleanupExpiredJobs() {
 				continue;
 			}
 			if (anchorTs > 0 && now - anchorTs > PAID_JOB_RETENTION_MS) {
-				unlinkJobFile(job);
+				unlinkJobFile(job, 'paid_retention_expired');
 				delete codes[code];
 				changed = true;
 			}
@@ -318,7 +370,7 @@ function cleanupExpiredJobs() {
 		}
 
 		if (createdAt > 0 && now - createdAt > JOB_TTL_MS) {
-			unlinkJobFile(job);
+			unlinkJobFile(job, 'ttl_expired');
 			delete codes[code];
 			changed = true;
 		}
@@ -326,6 +378,32 @@ function cleanupExpiredJobs() {
 
 	if (changed) {
 		writeCodes(codes);
+	}
+
+	// Orphan sweep: remove any unreferenced stale files left behind in uploadsDir
+	const activeFiles = new Set(
+		Object.values(codes)
+			.map((j) => (j && j.filename ? path.basename(j.filename) : null))
+			.filter(Boolean)
+	);
+	try {
+		if (fs.existsSync(uploadsDir)) {
+			for (const entry of fs.readdirSync(uploadsDir)) {
+				if (activeFiles.has(entry)) continue;
+				const fp = path.join(uploadsDir, entry);
+				const stat = fs.statSync(fp);
+				if (!stat.isFile()) continue;
+				if (now - stat.mtimeMs > JOB_TTL_MS) {
+					fs.unlinkSync(fp);
+					recordDeletionAudit('orphan_sweep', {
+						bytes: stat.size,
+						ageMinutes: Math.max(0, Math.round((now - stat.mtimeMs) / 60000)),
+					});
+				}
+			}
+		}
+	} catch (e) {
+		console.warn('Orphan sweep warning:', e.message);
 	}
 }
 
@@ -454,6 +532,59 @@ function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex }
 // GET /health -> lightweight uptime check
 app.get('/health', (req, res) => {
 	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, printerMode: getPrinterConfig().mode, uptimeSec: Math.round(process.uptime()) });
+});
+
+// GET /metrics/pilot -> aggregated zero-PII pilot metrics & deletion audit counts
+app.get('/metrics/pilot', (req, res) => {
+	const events = readJsonLines(PILOT_METRICS_FILE);
+	const audits = readJsonLines(DELETION_AUDIT_FILE);
+	let completedJobs = 0;
+	let failedJobs = 0;
+	let totalPagesPrinted = 0;
+	let grossSubtotalCents = 0;
+	let totalTaxCents = 0;
+	let grossTotalCents = 0;
+	let colorJobs = 0;
+	let duplexJobs = 0;
+
+	for (const ev of events) {
+		if (ev.outcome === 'completed') {
+			completedJobs += 1;
+			const sheets = (Number(ev.numPages) || 0) * (Number(ev.copies) || 1);
+			totalPagesPrinted += sheets;
+			grossSubtotalCents += Number(ev.subtotalCents) || 0;
+			totalTaxCents += Number(ev.taxCents) || 0;
+			grossTotalCents += Number(ev.totalCents) || 0;
+			if (ev.isColor) colorJobs += 1;
+			if (ev.isDuplex) duplexJobs += 1;
+		} else if (ev.outcome === 'failed') {
+			failedJobs += 1;
+		}
+	}
+
+	const totalJobs = completedJobs + failedJobs;
+	const deletionByReason = {};
+	for (const a of audits) {
+		const reason = String(a.reason || 'unknown');
+		deletionByReason[reason] = (deletionByReason[reason] || 0) + 1;
+	}
+
+	res.json({
+		totalJobs,
+		completedJobs,
+		failedJobs,
+		failureRate: totalJobs > 0 ? Number((failedJobs / totalJobs).toFixed(4)) : 0,
+		totalPagesPrinted,
+		grossSubtotalCents,
+		totalTaxCents,
+		grossTotalCents,
+		avgTicketCents: completedJobs > 0 ? Math.round(grossTotalCents / completedJobs) : 0,
+		colorShare: completedJobs > 0 ? Number((colorJobs / completedJobs).toFixed(4)) : 0,
+		duplexShare: completedJobs > 0 ? Number((duplexJobs / completedJobs).toFixed(4)) : 0,
+		currency: CURRENCY,
+		deletionEvents: audits.length,
+		deletionByReason,
+	});
 });
 
 // GET /printer/status -> check cabinet printer readiness (IPP Get-Printer-Attributes or simulate/pjl status)
@@ -911,7 +1042,20 @@ app.post('/print', async (req, res) => {
 		}
 
 		const amountBreakdown = job.amountBreakdown || null;
-		try { fs.unlinkSync(filePath); } catch (e) { console.warn('Could not delete file:', e); }
+		unlinkJobFile(job, 'printed');
+		recordPilotMetric({
+			outcome: 'completed',
+			numPages: job.numPages,
+			copies: printOptions.copies,
+			isColor: printOptions.color === 'color',
+			paperSize: printOptions.paperSize.toLowerCase(),
+			isDuplex: printOptions.duplex !== 'None',
+			subtotalCents: amountBreakdown ? amountBreakdown.subtotalCents : 0,
+			taxCents: amountBreakdown ? amountBreakdown.taxCents : 0,
+			totalCents: amountBreakdown ? amountBreakdown.totalCents : 0,
+			taxLabel: TAX_LABEL,
+			protocol: printResult.protocol,
+		});
 		// Re-read after await so concurrent uploads/updates are never overwritten
 		const latestCodes = readCodes();
 		delete latestCodes[rawCode];
@@ -945,6 +1089,11 @@ app.post('/print', async (req, res) => {
 				console.error('Failed to cancel uncaptured PaymentIntent after print failure:', cancelErr.message);
 			}
 		}
+		recordPilotMetric({
+			outcome: 'failed',
+			numPages: job.numPages,
+			protocol: getPrinterConfig().mode,
+		});
 		console.error('Printing error:', err);
 		res.status(500).json({
 			error: needsCapture

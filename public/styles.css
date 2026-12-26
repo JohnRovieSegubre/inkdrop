@@ -26,6 +26,17 @@
   --gray-700: #374151;
   --gray-800: #1f2937;
   --white: #ffffff;
+  /* Semantic tokens */
+  --color-accent: var(--brand-orange);
+  --color-accent-hover: var(--brand-orange-hover);
+  --color-bg: var(--brand-light);
+  --color-surface: var(--white);
+  --color-text: var(--gray-800);
+  --color-text-muted: var(--gray-500);
+  --color-border: var(--gray-200);
+  --color-success: var(--green-600);
+  --color-warning: var(--amber-700);
+  --color-danger: var(--red-600);
 }
 
 *, *::before, *::after {
@@ -599,4 +610,15 @@ button, input, select, textarea {
   .card-kiosk {
     padding: 2rem;
   }
+}
+
+.trust-note {
+  padding: 0.75rem 0.875rem;
+  border-radius: 0.5rem;
+  background-color: var(--gray-50);
+  border: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--color-text-muted);
+  text-align: center;
 }
