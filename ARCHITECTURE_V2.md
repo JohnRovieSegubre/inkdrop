@@ -1,52 +1,37 @@
-# INKDROP MVP ARCHITECTURE SPECIFICATION (v1.0)
-Goal: Build a reliable, self-service print kiosk for under $1,500. Core Constraint: Must operate unattended (self-recovery from errors).
+# INKDROP ARCHITECTURE SPECIFICATION (v2.1 — Option C Hybrid Wedge)
+Goal: Run a reliable, low-cost, QR-first indoor laser duplex pilot (60–90 day timebox) and convert validated operational metrics into a repeatable B2B white-label SaaS offering.
 
-## 1. HARDWARE STACK
+## 1. PILOT & HARDWARE STACK
 
-### A. The "Brain" (User Interface)
-*   **Device**: Samsung Galaxy Tab A9+ (or similar mid-range Android).
-*   **Requirement**: MUST have NFC (Near Field Communication) for payments.
-*   **OS**: Android 13+.
-*   **Role**: Runs the "InkDrop Kiosk App," handles file upload, processes payment, sends print command.
+### A. Controller / Kiosk Runtime
+*   **Device**: Mini-PC or tablet running Node.js 22+ (`npm start`) in a locked indoor placement.
+*   **Payment Mode**: QR-first Stripe PaymentIntents (online manual-capture authorization, captured only after print submission succeeds). Tap-to-Pay / Terminal hardware is deferred until pilot volume justifies it.
+*   **Connectivity**: Standard venue LAN or LTE failover router keeping the printer on a private subnet (`192.168.x.x`).
 
-### B. The "Engine" (Printer)
-*   **Device**: Brother HL-L5200DW (or HL-L6200DW).
-*   **Why**:
-    *   Workhorse reputation (hard to jam).
-    *   Cheap generic toner.
-    *   Excellent Network Protocol Support (IPP, LPR, Raw Port 9100).
-*   **Role**: Receives raw PCL/PDF data from the tablet.
+### B. Printer Engine
+*   **Class**: Workgroup laser duplex printer (e.g., Brother HL-L5200DW / HL-L6200DW or equivalent IPP-capable device).
+*   **Protocol**: **IPP** (`PRINTER_MODE=ipp`, primary) supporting `Get-Printer-Attributes` (`0x000b`), `Validate-Job` (`0x0004`), `Print-Job` (`0x0002`), and `Get-Job-Attributes` (`0x0009`). **PJL/9100** (`PRINTER_MODE=pjl`) remains available as fallback.
+*   **Security**: Printer stays isolated on the local subnet; only the InkDrop host communicates with it.
 
-### C. The "Nervous System" (Connectivity)
-*   **Device**: Mobile Hotspot (e.g., Alcatel Linkzone or generic 5G puck) OR a Travel Router with a USB modem.
-*   **Role**: Creates a private WPA2 Wi-Fi network inside the cabinet named `InkDrop_Internal`.
+## 2. SOFTWARE & DATA LIFECYCLE
 
----
+### A. Pricing & Tax
+*   Stepped 1st-page pricing covers payment processor minimums (`PRICE_FIRST_PAGE_BW=109`, `PRICE_FIRST_PAGE_COLOR=129`, `MIN_CHARGE_CENTS=109` CAD default).
+*   CRA GST/HST is configured via `TAX_RATE_BPS`, `TAX_LABEL`, `TAX_INCLUSIVE`, and optional `BUSINESS_TAX_ID`.
 
-## 2. SOFTWARE ARCHITECTURE
+### B. Payment Safety
+*   Live `paymentIntents.create()` uses `capture_method: 'manual'` with deterministic idempotency keys.
+*   `POST /print` verifies `paymentIntent.metadata.printCode` matches the requested code, validates job options via IPP `Validate-Job` (`0x0004`), submits via `Print-Job`, and captures the hold only on success (releasing the hold on failure).
+*   `POST /webhooks/stripe` verifies signatures with `express.raw()` mounted before JSON parsing.
 
-### A. Kiosk Application (Frontend)
-*   **Tech Stack**: Web App (React/HTML5) wrapper or Native Android App.
-*   **Payment**: **Stripe Tap to Pay on Android SDK**.
-    *   *Decision*: We are bypassing the physical Stripe Terminal Reader M2. The tablet ITSELF is the terminal.
-*   **Printing**: **IPP (Internet Printing Protocol)** or Raw TCP (Port 9100).
-    *   *Logic*: The app generates a PDF, sends it directly to the Printer's IP address (e.g., `192.168.1.50`) over the local Wi-Fi.
+### C. Privacy & Auto-Delete Lifecycle
+*   PDF uploads require `%PDF-` magic-byte headers; images are normalized to orientation-aware PDFs via `sharp` + `pdf-lib`.
+*   Files are unlinked immediately after print completion or TTL expiry, with an orphan sweep removing stale unreferenced files.
+*   Deletion audits (`deletion_audit.jsonl`) and pilot metrics (`GET /metrics/pilot`) store **zero PII** (no filenames, original names, IPs, or print codes).
 
-### B. Network Topology (Local Closed Loop)
-*   **WAN**: Cellular Data (Sim Card in Tablet or Hotspot).
-*   **LAN**: `192.168.x.x` subnet.
-*   **Security**: The Printer is NOT exposed to the public internet. Only the Tablet can talk to it.
-
----
-
-## 3. USER FLOW (Physical Walkthrough)
-
-1.  **Attract**: Screen shows "InkDrop: Tap to Print".
-2.  **Upload**: User scans QR code or visits `inkdrop.print` on their phone to upload a file.
-3.  **Code**: User gets a 6-digit code.
-4.  **Input**: User enters code on the Tablet.
-5.  **Preview**: Tablet fetches job metadata (Pages: 5, B&W). Calculates price ($1.25).
-6.  **Pay**: Tablet prompts "Tap Card on Screen". User taps Visa/Mastercard.
-7.  **Process**: Stripe SDK processes payment via Cellular Data.
-8.  **Print**: On Success, Tablet opens socket to `192.168.1.50:9100` and streams print data.
-9.  **Collect**: User grabs paper from the output tray (cabinet slot).
+## 3. CUSTOMER FLOW
+1.  **Scan / Visit**: User scans the offline SVG QR code or opens `/` on their phone.
+2.  **Upload**: User uploads a PDF or image and receives a 6-digit print code with clear expiry countdown and auto-delete notice.
+3.  **Customize**: User enters the code at `/kiosk.html` and selects copies, color, paper size, and duplex.
+4.  **Authorize**: Server computes stepped subtotal + tax and creates a manual-capture Stripe PaymentIntent.
+5.  **Validate & Print**: Server verifies `metadata.printCode`, runs IPP `Validate-Job`, submits via `Print-Job`, captures payment on success (or releases hold on failure), deletes the file, and records a zero-PII metric + deletion audit entry.

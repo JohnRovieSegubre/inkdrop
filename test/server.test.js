@@ -12,6 +12,8 @@ process.env.NODE_ENV = 'test';
 process.env.MOCK_PAYMENTS = 'true';
 process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
 process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
+process.env.INKDROP_AUDIT_LOG = path.join(tmpRoot, 'deletion_audit.jsonl');
+process.env.INKDROP_METRICS_FILE = path.join(tmpRoot, 'pilot_metrics.jsonl');
 process.env.LOOKUP_RATE_LIMIT = '100';
 process.env.UPLOAD_RATE_LIMIT = '100';
 process.env.PAYMENT_RATE_LIMIT = '100';
@@ -873,5 +875,49 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		} finally {
 			await new Promise((resolve) => mockIpp.close(resolve));
 		}
+	});
+});
+
+describe('PR #6: Trust copy, semantic tokens, orphan sweep, zero-PII audit & pilot metrics', () => {
+	it('sweeps orphaned stale files and keeps deletion audit strictly non-PII', () => {
+		const uploadsDir = process.env.INKDROP_UPLOADS_DIR;
+		const auditFile = process.env.INKDROP_AUDIT_LOG;
+		const orphanPath = path.join(uploadsDir, 'secret-orphan-resume.pdf');
+		fs.writeFileSync(orphanPath, '%PDF-1.4\n%%EOF');
+		const staleTime = new Date(Date.now() - 3 * 60 * 60 * 1000);
+		fs.utimesSync(orphanPath, staleTime, staleTime);
+
+		cleanupExpiredJobs();
+
+		assert.equal(fs.existsSync(orphanPath), false, 'Orphan file older than TTL must be swept');
+		const rawAudit = fs.readFileSync(auditFile, 'utf8');
+		assert.match(rawAudit, /"reason":"orphan_sweep"/);
+		assert.doesNotMatch(rawAudit, /secret-orphan-resume\.pdf/, 'Audit log must not contain filenames');
+		assert.doesNotMatch(rawAudit, /printCode/, 'Audit log must not contain print codes');
+	});
+
+	it('serves aggregated zero-PII pilot metrics at GET /metrics/pilot', async () => {
+		const r = await fetch(`${baseUrl}/metrics/pilot`);
+		assert.equal(r.status, 200);
+		const m = await r.json();
+		assert.ok(m.completedJobs >= 3, 'Should count completed print jobs from earlier tests');
+		assert.ok(m.totalPagesPrinted >= 3);
+		assert.ok(m.grossTotalCents > 0);
+		assert.ok(m.avgTicketCents > 0);
+		assert.ok(m.deletionEvents >= 1);
+		assert.equal(m.deletionByReason.orphan_sweep >= 1, true);
+		assert.equal(m.deletionByReason.printed >= 1, true);
+	});
+
+	it('includes upfront trust copy in index.html and semantic tokens in styles.css', () => {
+		const publicDir = path.join(__dirname, '..', 'public');
+		const indexHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+		const stylesCss = fs.readFileSync(path.join(publicDir, 'styles.css'), 'utf8');
+		assert.match(indexHtml, /id=["']trust-copy["']/);
+		assert.match(indexHtml, /deleted automatically/i);
+		assert.match(stylesCss, /--color-accent:/);
+		assert.match(stylesCss, /--color-surface:/);
+		assert.match(stylesCss, /--color-danger:/);
+		assert.match(stylesCss, /\.trust-note\s*\{/);
 	});
 });
