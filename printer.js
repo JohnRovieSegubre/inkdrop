@@ -352,6 +352,9 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 			'color-supported',
 			'print-color-mode-supported',
 			'copies-supported',
+			'marker-levels',
+			'marker-names',
+			'marker-low-levels',
 		]),
 	];
 	const res = await sendIppWithFallback(
@@ -393,6 +396,17 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 		mediaSupported,
 		colorModesSupported,
 	};
+	const rawMarkerLevels = toArr(p['marker-levels']).map((v) => Number(v));
+	const rawMarkerNames = toArr(p['marker-names']).map(String);
+	const rawMarkerLowLevels = toArr(p['marker-low-levels']).map((v) => Number(v));
+	const markers = rawMarkerLevels.map((lvl, idx) => ({
+		name: rawMarkerNames[idx] || `marker-${idx + 1}`,
+		level: Number.isFinite(lvl) ? lvl : -2,
+		lowLevel: Number.isFinite(rawMarkerLowLevels[idx]) ? rawMarkerLowLevels[idx] : null,
+	}));
+	const knownLevels = markers.map((m) => m.level).filter((l) => l >= 0 && l <= 100);
+	const minMarkerLevel = knownLevels.length > 0 ? Math.min(...knownLevels) : null;
+
 	const ready = state !== 5 && accepting && fatal.length === 0 && pdfSupported;
 	return {
 		ready,
@@ -404,6 +418,8 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 		documentFormats,
 		pdfSupported,
 		capabilities,
+		markers,
+		minMarkerLevel,
 		reason: !pdfSupported ? 'Printer does not advertise application/pdf support' : undefined,
 	};
 }

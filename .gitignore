@@ -8,3 +8,6 @@ print_codes.json
 .DS_Store
 
 receipts.jsonl
+inkdrop.sqlite
+inkdrop.sqlite-wal
+inkdrop.sqlite-shm

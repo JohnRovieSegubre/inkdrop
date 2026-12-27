@@ -762,6 +762,60 @@ button, input, select, textarea {
   }
 }
 
+/* --- Sprint 2 Part 2: Phone-Only Express Checkout & Promo Vouchers --- */
+.express-checkout {
+  text-align: left;
+  background: var(--color-surface-muted, #f8fafc);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 12px;
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.express-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.express-title {
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--gray-800);
+}
+.voucher-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+}
+.voucher-row .preview-input {
+  flex: 1;
+  text-transform: uppercase;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.voucher-btn {
+  min-height: 40px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.875rem;
+}
+.exp-done-box {
+  background: var(--green-50);
+  border: 1px solid #bbf7d0;
+  border-radius: 10px;
+  padding: 0.9rem;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.exp-receipt-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
 /* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
 .office-guide {
   text-align: left;

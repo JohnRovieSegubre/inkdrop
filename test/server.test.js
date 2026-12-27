@@ -12,6 +12,8 @@ process.env.NODE_ENV = 'test';
 process.env.MOCK_PAYMENTS = 'true';
 process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
 process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
+process.env.INKDROP_DB_FILE = path.join(tmpRoot, 'inkdrop.sqlite');
+process.env.PROMO_VOUCHERS = 'FREE100:100%,HALF50:50%,SAVE100:100';
 process.env.INKDROP_AUDIT_LOG = path.join(tmpRoot, 'deletion_audit.jsonl');
 process.env.INKDROP_METRICS_FILE = path.join(tmpRoot, 'pilot_metrics.jsonl');
 process.env.INKDROP_RECEIPTS_FILE = path.join(tmpRoot, 'receipts.jsonl');
@@ -22,6 +24,8 @@ process.env.SUPPORT_CONTACT = 'desk@inkdrop.local';
 
 const {
 	app,
+	store,
+	parsePromoVouchers,
 	calculateAmountCents,
 	sanitizeOriginalName,
 	hasPdfMagicBytes,
@@ -51,6 +55,7 @@ before(async () => {
 
 after(async () => {
 	await new Promise((resolve) => server.close(resolve));
+	if (store && typeof store.close === 'function') store.close();
 	fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -1127,6 +1132,251 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 		for (const token of ['office-guide-box', 'office-retry-btn', 'OFFICE_EXT_RE', 'preferredCopies']) {
 			assert.match(indexHtml, new RegExp(token), `index.html should include ${token}`);
+		}
+	});
+});
+
+describe('Sprint 2 Part 2: SQLite WAL, Telemetry Heartbeat & Phone-Only Express Checkout + Vouchers', () => {
+	it('runs SQLite in WAL mode, enforces atomic print locks, deduplicates Stripe events, and migrates legacy JSON', () => {
+		const { createStore } = require('../db');
+		assert.equal(store.getJournalMode(), 'wal');
+
+		const migRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-mig-'));
+		const legacyJson = path.join(migRoot, 'print_codes.json');
+		const migDb = path.join(migRoot, 'inkdrop.sqlite');
+		fs.writeFileSync(legacyJson, JSON.stringify({
+			'112233': {
+				filename: 'legacy.pdf',
+				originalName: 'legacy.pdf',
+				numPages: 2,
+				createdAt: Date.now(),
+				paid: false,
+				printed: false,
+			},
+		}), 'utf8');
+
+		const s = createStore({ dbPath: migDb, legacyJsonPath: legacyJson });
+		try {
+			assert.equal(s.getJournalMode(), 'wal');
+			const job = s.readAllJobs()['112233'];
+			assert.ok(job);
+			assert.equal(job.numPages, 2);
+
+			// Atomic print lock prevents concurrent double-printing
+			assert.equal(s.acquirePrintLock('112233'), true);
+			assert.equal(s.acquirePrintLock('112233'), false);
+			s.releasePrintLock('112233');
+			assert.equal(s.acquirePrintLock('112233'), true);
+
+			// Idempotent Stripe webhook event ledger
+			assert.equal(s.recordStripeEventIfNew('evt_test_001', 'payment_intent.succeeded', '112233', 'pi_1'), true);
+			assert.equal(s.recordStripeEventIfNew('evt_test_001', 'payment_intent.succeeded', '112233', 'pi_1'), false);
+			assert.equal(s.hasStripeEvent('evt_test_001'), true);
+
+			// Zero-PII deletion audit summary
+			s.recordDeletionAuditRow('printed', { filePresent: true });
+			const summary = s.getDeletionAuditSummary();
+			assert.equal(summary.total, 1);
+			assert.equal(summary.byReason.printed, 1);
+		} finally {
+			s.close();
+			fs.rmSync(migRoot, { recursive: true, force: true });
+		}
+	});
+
+	it('parses IPP marker-levels in printer.js, detects supply/jam/disk alerts, and signs/debounces heartbeat webhooks', async () => {
+		const http = require('node:http');
+		const crypto = require('node:crypto');
+		const { checkPrinterReady, encodeAttr, TAG_ENUM, TAG_BOOLEAN, TAG_KEYWORD, TAG_INTEGER, TAG_MIME_MEDIA_TYPE } = require('../printer');
+		const { collectTelemetry, signTelemetryPayload, createHeartbeatDispatcher } = require('../telemetry');
+
+		// 1. Mock IPP server returning low toner (8%)
+		const mockIpp = http.createServer((req, res) => {
+			req.resume();
+			req.on('end', () => {
+				const reply = Buffer.concat([
+					Buffer.from([0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+					Buffer.from([0x01]),
+					Buffer.from([0x04]),
+					encodeAttr(TAG_ENUM, 'printer-state', 3),
+					encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+					encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'toner-low-warning'),
+					encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format-supported', 'application/pdf'),
+					encodeAttr(0x42, 'marker-names', 'Black Toner'),
+					encodeAttr(TAG_INTEGER, 'marker-levels', 8),
+					encodeAttr(TAG_INTEGER, 'marker-low-levels', 15),
+					Buffer.from([0x03]),
+				]);
+				res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+				res.end(reply);
+			});
+		});
+		await new Promise((resolve) => mockIpp.listen(0, '127.0.0.1', resolve));
+
+		// 2. Mock webhook receiver verifying HMAC signature
+		const webhookHits = [];
+		const secret = 'test-heartbeat-secret-123';
+		const mockWebhook = http.createServer((req, res) => {
+			const chunks = [];
+			req.on('data', (c) => chunks.push(c));
+			req.on('end', () => {
+				const raw = Buffer.concat(chunks).toString('utf8');
+				webhookHits.push({
+					sig: req.headers['x-inkdrop-signature-256'],
+					raw,
+					body: JSON.parse(raw),
+				});
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end('{"ok":true}');
+			});
+		});
+		await new Promise((resolve) => mockWebhook.listen(0, '127.0.0.1', resolve));
+
+		try {
+			const ippPort = mockIpp.address().port;
+			const status = await checkPrinterReady({
+				mode: 'ipp',
+				ip: '127.0.0.1',
+				port: ippPort,
+				uri: `ipp://127.0.0.1:${ippPort}/ipp/print`,
+			});
+			assert.equal(status.ready, true);
+			assert.equal(status.minMarkerLevel, 8);
+			assert.equal(status.markers[0].name, 'Black Toner');
+
+			const snap = await collectTelemetry({
+				checkPrinterReadyFn: async () => status,
+				lowTonerPct: 15,
+				lowDiskPct: 99,
+			});
+			assert.equal(snap.status, 'degraded');
+			assert.ok(snap.alerts.some((a) => a.code === 'low_toner'));
+
+			// HMAC signature helper check
+			const expectedSig = 'sha256=' + crypto.createHmac('sha256', secret).update('{"a":1}').digest('hex');
+			assert.equal(signTelemetryPayload('{"a":1}', secret), expectedSig);
+
+			// Dispatcher debouncing & state-transition override
+			const dispatcher = createHeartbeatDispatcher({
+				webhookUrl: `http://127.0.0.1:${mockWebhook.address().port}/hook`,
+				webhookSecret: secret,
+				debounceMs: 60 * 60 * 1000,
+			});
+
+			const first = await dispatcher.dispatch(snap, { nowMs: 1000 });
+			assert.equal(first.sent, true);
+			assert.equal(webhookHits.length, 1);
+			assert.equal(webhookHits[0].sig, signTelemetryPayload(webhookHits[0].raw, secret));
+
+			// Identical state within debounce window -> skipped
+			const second = await dispatcher.dispatch(snap, { nowMs: 2000 });
+			assert.equal(second.sent, false);
+			assert.equal(second.reason, 'debounced');
+			assert.equal(webhookHits.length, 1);
+
+			// State transition (jam occurs) -> fires immediately despite debounce window
+			const jamSnap = await collectTelemetry({
+				checkPrinterReadyFn: async () => ({ ...status, ready: false, fatalReasons: ['media-jam'], reasons: ['media-jam'] }),
+				lowTonerPct: 15,
+				lowDiskPct: 1,
+			});
+			const third = await dispatcher.dispatch(jamSnap, { nowMs: 3000 });
+			assert.equal(third.sent, true);
+			assert.equal(webhookHits.length, 2);
+			assert.ok(webhookHits[1].body.alerts.some((a) => a.code === 'printer_jam'));
+
+			// GET /telemetry endpoint
+			const tRes = await fetch(`${baseUrl}/telemetry`);
+			assert.ok([200, 503].includes(tRes.status));
+			const tBody = await tRes.json();
+			assert.equal(typeof tBody.uptimeSec, 'number');
+			assert.ok(Array.isArray(tBody.alerts));
+		} finally {
+			await new Promise((resolve) => mockIpp.close(resolve));
+			await new Promise((resolve) => mockWebhook.close(resolve));
+		}
+	});
+
+	it('supports Phone-Only Express Checkout with single-use promo vouchers (pre-tax GST math, 100% free print, 409 reuse)', async () => {
+		// 1. Voucher parser
+		const parsed = parsePromoVouchers('FREE100:100%,HALF50:50%,SAVE100:100,BAD:0%');
+		assert.deepEqual(parsed.get('FREE100'), { code: 'FREE100', type: 'percent', value: 100 });
+		assert.deepEqual(parsed.get('HALF50'), { code: 'HALF50', type: 'percent', value: 50 });
+		assert.deepEqual(parsed.get('SAVE100'), { code: 'SAVE100', type: 'fixed', value: 100 });
+		assert.equal(parsed.has('BAD'), false);
+
+		// 2. /config advertises vouchersEnabled
+		const cfgRes = await fetch(`${baseUrl}/config`);
+		const cfgBody = await cfgRes.json();
+		assert.equal(cfgBody.vouchersEnabled, true);
+
+		// 3. Validate 50% promo voucher pre-tax + GST math (1 pg B&W = 109c -> 50% off = 55c discount -> 54c subtotal -> 3c GST -> 57c total)
+		const valHalf = await fetch(`${baseUrl}/voucher/validate`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ voucherCode: 'half50', numPages: 1, copies: 1, isColor: false, paperSize: 'letter', isDuplex: false }),
+		});
+		assert.equal(valHalf.status, 200);
+		const halfBody = await valHalf.json();
+		assert.equal(halfBody.valid, true);
+		assert.equal(halfBody.voucherCode, 'HALF50');
+		assert.equal(halfBody.rawSubtotalCents, 109);
+		assert.equal(halfBody.discountCents, 55);
+		assert.equal(halfBody.subtotalCents, 54);
+		assert.equal(halfBody.taxCents, 3);
+		assert.equal(halfBody.totalCents, 57);
+
+		// 4. Invalid voucher returns 404
+		const valMiss = await fetch(`${baseUrl}/voucher/validate`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ voucherCode: 'NOPE999', numPages: 1 }),
+		});
+		assert.equal(valMiss.status, 404);
+
+		// 5. End-to-end 100% free voucher print from phone without Stripe charge
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'express.pdf');
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(upRes.status, 200);
+		const { printCode } = await upRes.json();
+
+		const piRes = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode, copies: 1, isColor: false, paperSize: 'letter', isDuplex: false, voucherCode: 'FREE100' }),
+		});
+		assert.equal(piRes.status, 200);
+		const piBody = await piRes.json();
+		assert.equal(piBody.freeVoucher, true);
+		assert.equal(piBody.totalCents, 0);
+		assert.match(piBody.paymentIntentId, /^pi_voucher_/);
+
+		const printRes = await fetch(`${baseUrl}/print`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode, paymentIntentId: piBody.paymentIntentId, copies: 1, isColor: false, paperSize: 'letter', isDuplex: false }),
+		});
+		assert.equal(printRes.status, 200);
+		const printBody = await printRes.json();
+		assert.ok(printBody.receiptUrl && printBody.receiptUrl.startsWith('/receipt/'));
+
+		// 6. Single-use voucher cannot be reused (returns 409)
+		const reuseRes = await fetch(`${baseUrl}/voucher/validate`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ voucherCode: 'FREE100', numPages: 1 }),
+		});
+		assert.equal(reuseRes.status, 409);
+
+		// 7. Express Checkout DOM hooks exist in index.html
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		for (const id of ['express-checkout', 'exp-copies', 'exp-voucher-input', 'exp-pay-print-btn', 'exp-receipt-link']) {
+			assert.match(indexHtml, new RegExp(`id=["']${id}["']`));
 		}
 	});
 });
