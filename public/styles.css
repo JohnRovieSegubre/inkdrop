@@ -1047,5 +1047,3 @@ button, input, select, textarea {
 .receipt-link-btn {
   text-decoration: none;
 }
-
-.receipt-discount { color: var(--green-700); font-weight: 600; }
