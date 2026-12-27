@@ -36,6 +36,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			print_options_json TEXT,
 			amount_breakdown_json TEXT,
 			voucher_code TEXT,
+			preview_token TEXT,
+			tier1_edits_json TEXT,
 			preferred_options_json TEXT
 		);
 
@@ -62,14 +64,11 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		);
 	`);
 
-	try {
-		db.exec(`ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT`);
-	} catch (_) {}
-
 	let lastLegacyMtimeMs = 0;
 
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
+	try { db.exec('ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT'); } catch (_) {}
 
 	function rowToJob(row) {
 		if (!row) return null;

@@ -717,8 +717,8 @@ describe('Printer adapter (IPP & PJL) and zero-CDN frontend', () => {
 		const httpsSvg = QR.renderSvg('https://print.inkdrop-kiosk.example.com/');
 		assert.ok(httpsSvg && httpsSvg.startsWith('<svg '), 'HTTPS URL should render a valid QR SVG');
 
-		const tooLong = QR.renderSvg('https://example.com/' + 'a'.repeat(90));
-		assert.equal(tooLong, null, 'URLs exceeding V4 EC-L byte capacity should return null for text fallback');
+		const tooLong = QR.renderSvg('https://example.com/' + 'a'.repeat(130));
+		assert.equal(tooLong, null, 'URLs exceeding V6 EC-L byte capacity should return null for text fallback');
 	});
 
 	it('marks printer not ready on offline-report reason or missing application/pdf support', async () => {
@@ -1090,7 +1090,49 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 		assert.match(indexHtml, /pricing-preview/);
 		assert.match(indexHtml, /image\/heic/);
-		assert.match(indexHtml, /placard\.html/);
+		assert.doesNotMatch(indexHtml, /placard\.html/);
+	});
+
+	it('carries over phone-side preferredOptions from /upload to /get-job-details and includes PR #7 UX bug fixes in kiosk.html & index.html', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'carryover.pdf');
+		form.append('preferredCopies', '4');
+		form.append('preferredColor', 'color');
+		form.append('preferredPaper', 'legal');
+		form.append('preferredDuplex', 'true');
+
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(upRes.status, 200);
+		const { printCode } = await upRes.json();
+
+		const detRes = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode }),
+		});
+		assert.equal(detRes.status, 200);
+		const det = await detRes.json();
+		assert.deepEqual(det.preferredOptions, {
+			copies: 4,
+			isColor: true,
+			paperSize: 'legal',
+			isDuplex: true,
+		});
+
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		for (const token of ['firstPageBw', 'firstPageColor', 'taxRateBps', 'receipt-qr-card', 'receipt-qr-container', 'receipt-link', 'pause-reset-button', 'paymentVoided', 'preferredOptions']) {
+			assert.match(kioskHtml, new RegExp(token), `kiosk.html should include ${token}`);
+		}
+
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		for (const token of ['office-guide-box', 'office-retry-btn', 'OFFICE_EXT_RE', 'preferredCopies']) {
+			assert.match(indexHtml, new RegExp(token), `index.html should include ${token}`);
+		}
 	});
 
 	it('carries over phone-side preferredOptions from /upload to /get-job-details and includes PR #7 UX bug fixes in kiosk.html & index.html', async () => {
@@ -1470,5 +1512,74 @@ describe('True-to-Paper Mobile Print Preview & Tier 1 Print-Edit Controls', () =
 		for (const id of ['paper-sheet', 'paper-preview-img', 'duplex-badge', 'prev-page-btn', 'next-page-btn', 'rotate-left-btn', 'rotate-right-btn', 'exp-fit-mode', 'exp-orientation', 'crop-warning', 'exp-page-range', 'exp-preview-confirm']) {
 			assert.match(indexHtml, new RegExp(`id=["']${id}["']`));
 		}
+	});
+});
+
+describe('Walk-Up UX Fixes, Off-Hours Recovery & QR Capacity', () => {
+	it('removes internal /placard.html link from index.html, persists active job in sessionStorage, and meets WCAG AA contrast', () => {
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		const stylesCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+		const trustStart = indexHtml.indexOf('id="trust-copy"');
+		assert.ok(trustStart !== -1, 'trust-copy section missing');
+		const trustSection = indexHtml.slice(trustStart, indexHtml.indexOf('</p>', trustStart));
+		assert.equal(trustSection.includes('/placard.html'), false, 'internal /placard.html link leaked into #trust-copy');
+		assert.match(indexHtml, /ACTIVE_JOB_STORAGE_KEY\s*=\s*'inkdrop_active_job'/);
+		assert.match(indexHtml, /sessionStorage\.setItem/);
+		assert.match(indexHtml, /sessionStorage\.removeItem/);
+		assert.match(stylesCss, /\.brand-subtitle\s*\{[\s\S]*?color:\s*#c2410c;/);
+		assert.match(stylesCss, /\.hint-muted\s*\{[\s\S]*?color:\s*var\(--gray-600\);/);
+	});
+
+	it('fails closed on kiosk.html printer status network errors and maps raw IPP reasons to plain English', () => {
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		assert.match(kioskHtml, /Status unavailable — retrying automatically/);
+		assert.match(kioskHtml, /catch\s*\(_\)\s*\{\s*\n?\s*printerAvailable\s*=\s*false;/);
+		assert.match(kioskHtml, /function humanizePrinterReason\(/);
+		assert.match(kioskHtml, /Paper jam — please alert staff/);
+		assert.match(kioskHtml, /Out of paper — waiting for refill/);
+	});
+
+	it('encodes URLs beyond Version 4 (78 bytes) in placard.html inline QR generator (Versions 1-6, EC-L)', () => {
+		const placardHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'placard.html'), 'utf8');
+		const scriptMatch = placardHtml.match(/<script>([\s\S]*?)<\/script>/);
+		assert.ok(scriptMatch, 'placard inline script missing');
+		const qrMatch = scriptMatch[1].match(/(const QR = \(\(\) => \{[\s\S]*?\}\)\(\);)/);
+		assert.ok(qrMatch, 'QR IIFE missing from placard.html');
+		const QR = new Function(`${qrMatch[1]}; return QR;`)();
+		const longUrl = 'https://kiosk.inkdrop.ca/?venue=fort-simpson-nahanni-visitor-centre&source=lobby-table-tent&campaign=pilot-2026-q1&ref=01';
+		assert.ok(longUrl.length > 78 && longUrl.length <= 134, `unexpected test URL length: ${longUrl.length}`);
+		const svg = QR.renderSvg(longUrl);
+		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
+		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
+	});
+});
+
+describe('PR #9/#10 QA Blocker Fixes', () => {
+	it('persists tier1Edits on post-Stripe re-read, uses edited.pageCount for receipt/metrics/duplex, and prunes previewLimiter (15m window)', () => {
+		const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+		const dbSrc = fs.readFileSync(path.join(__dirname, '..', 'db.js'), 'utf8');
+		assert.match(serverSrc, /latestCodes\[rawCode\]\.tier1Edits\s*=\s*tier1Edits;/);
+		assert.match(serverSrc, /let printedPageCount = Number\(job\.numPages\) \|\| 1;/);
+		assert.match(serverSrc, /printedPageCount = edited\.pageCount;/);
+		assert.match(serverSrc, /if \(printedPageCount <= 1 && printOptions\.duplex !== 'None'\)/);
+		assert.match(serverSrc, /numPages:\s*printedPageCount,/);
+		assert.match(serverSrc, /const PREVIEW_RATE_WINDOW_MS = 15 \* 60 \* 1000;/);
+		assert.match(serverSrc, /previewLimiter\.prune\(\);/);
+		const altMatches = dbSrc.match(/ALTER TABLE jobs ADD COLUMN preview_token TEXT/g) || [];
+		assert.equal(altMatches.length, 1, 'duplicate ALTER TABLE preview_token found in db.js');
+		const tierMatches = dbSrc.match(/ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT/g) || [];
+		assert.equal(tierMatches.length, 1, 'duplicate ALTER TABLE tier1_edits_json found in db.js');
+	});
+
+	it('upgrades kiosk.html inline receipt QR encoder to Versions 1-6 (134 bytes EC-L)', () => {
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		const qrMatch = kioskHtml.match(/(const QR = \(\(\) => \{[\s\S]*?\}\)\(\);)/);
+		assert.ok(qrMatch, 'QR IIFE missing from kiosk.html');
+		const QR = new Function(`${qrMatch[1]}; return QR;`)();
+		const longReceiptUrl = 'https://kiosk.inkdrop.ca/receipt/PI_3QXYZ1234567890ABCDEFGH?venue=fort-simpson-nahanni-visitor-centre&ref=01';
+		assert.ok(longReceiptUrl.length > 78 && longReceiptUrl.length <= 134);
+		const svg = QR.renderSvg(longReceiptUrl);
+		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
+		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
 	});
 });
