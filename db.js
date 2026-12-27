@@ -319,6 +319,18 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		return res.changes > 0;
 	}
 
+	function releaseVoucherReservation(code, paymentReference = null) {
+		const normalized = String(code || '').trim().toUpperCase();
+		if (!normalized) return false;
+		const stmt = paymentReference
+			? db.prepare('DELETE FROM redeemed_vouchers WHERE code = ? AND payment_reference = ?')
+			: db.prepare('DELETE FROM redeemed_vouchers WHERE code = ?');
+		const res = paymentReference
+			? stmt.run(normalized, String(paymentReference))
+			: stmt.run(normalized);
+		return res.changes > 0;
+	}
+
 	function getJournalMode() {
 		const row = db.prepare('PRAGMA journal_mode').get();
 		return row ? String(row.journal_mode || '').toLowerCase() : null;
@@ -346,6 +358,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		getDeletionAuditSummary,
 		isVoucherRedeemed,
 		redeemVoucher,
+		releaseVoucherReservation,
 		getJournalMode,
 		syncLegacyJsonIfModified,
 		close,
