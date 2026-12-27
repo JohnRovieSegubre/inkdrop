@@ -910,10 +910,9 @@ describe('PR #6: Trust copy, semantic tokens, orphan sweep, zero-PII audit & pil
 		const r = await fetch(`${baseUrl}/metrics/pilot`);
 		assert.equal(r.status, 200);
 		const m = await r.json();
-		assert.ok(m.completedJobs >= 3, 'Should count completed print jobs from earlier tests');
-		assert.ok(m.totalPagesPrinted >= 3);
-		assert.ok(m.grossTotalCents > 0);
-		assert.ok(m.avgTicketCents > 0);
+		assert.ok(m.mockJobsExcluded >= 3, 'Should exclude mock-mode print jobs from live CRA totals');
+		assert.equal(typeof m.uploadedJobs, 'number');
+		assert.equal(typeof m.uploadToPaidConversionRate, 'number');
 		assert.ok(m.deletionEvents >= 1);
 		assert.equal(m.deletionByReason.orphan_sweep >= 1, true);
 		assert.equal(m.deletionByReason.printed >= 1, true);
@@ -1581,5 +1580,99 @@ describe('PR #9/#10 QA Blocker Fixes', () => {
 		const svg = QR.renderSvg(longReceiptUrl);
 		const vb = svg && svg.match(/viewBox="0 0 (\d+) \1"/);
 		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
+	});
+});
+
+describe('PR #16: wave-pr12-peer-review hardening regressions', () => {
+	it('auto-waives 1-49c CAD remainder in calculateAmountCents so /voucher/validate matches checkout', () => {
+		const res = calculateAmountCents({
+			numPages: 1,
+			copies: 1,
+			isColor: false,
+			paperSize: 'letter',
+			isDuplex: false,
+			voucher: { code: 'ALMOSTFREE', type: 'fixed', value: 80 },
+		});
+		// 109c - 80c = 29c + 1c GST = 30c (< 50c Stripe floor) -> waived to 0c
+		assert.equal(res.rawSubtotalCents, 109);
+		assert.equal(res.discountCents, 80);
+		assert.equal(res.remainderWaivedCents, 30);
+		assert.equal(res.totalCents, 0);
+		assert.equal(res.freeVoucher, true);
+	});
+
+	it('renders Original Subtotal, Promo code, and waived remainder on receipt HTML', async () => {
+		recordReceipt({
+			ref: 'PRM001',
+			numPages: 1,
+			copies: 1,
+			isColor: false,
+			paperSize: 'letter',
+			isDuplex: false,
+			rawSubtotalCents: 109,
+			discountCents: 80,
+			remainderWaivedCents: 30,
+			voucherCode: 'ALMOSTFREE',
+			subtotalCents: 0,
+			taxCents: 0,
+			totalCents: 0,
+			taxLabel: 'GST',
+			taxRateBps: 500,
+			taxInclusive: false,
+			currency: 'cad',
+		});
+		const htmlRes = await fetch(`${baseUrl}/receipt/PRM001`);
+		assert.equal(htmlRes.status, 200);
+		const html = await htmlRes.text();
+		assert.match(html, /Original Subtotal/);
+		assert.match(html, /ALMOSTFREE/);
+		assert.match(html, /receipt-discount/);
+		assert.match(html, /&lt;\$0\.50 waived/);
+	});
+
+	it('sweeps crash-orphaned files older than 15m from secure_prints/.tmp', () => {
+		const stagingDir = path.join(process.env.INKDROP_UPLOADS_DIR, '.tmp');
+		fs.mkdirSync(stagingDir, { recursive: true });
+		const staleTmp = path.join(stagingDir, 'orphan-upload.tmp');
+		fs.writeFileSync(staleTmp, 'partial bytes');
+		const twentyMinAgo = new Date(Date.now() - 20 * 60 * 1000);
+		fs.utimesSync(staleTmp, twentyMinAgo, twentyMinAgo);
+
+		cleanupExpiredJobs();
+
+		assert.equal(fs.existsSync(staleTmp), false);
+		const rawAudit = fs.readFileSync(process.env.INKDROP_AUDIT_LOG, 'utf8');
+		assert.match(rawAudit, /"reason":"staging_orphan_sweep"/);
+	});
+
+	it('releases single-use voucher reservations cleanly in SQLite', () => {
+		assert.equal(store.redeemVoucher('RSVTEST1', { discountCents: 50, paymentReference: 'rsv_abc' }), true);
+		assert.equal(store.isVoucherRedeemed('RSVTEST1'), true);
+		// Wrong reservation ref must not delete someone else's redemption
+		assert.equal(store.releaseVoucherReservation('RSVTEST1', 'rsv_wrong'), false);
+		assert.equal(store.isVoucherRedeemed('RSVTEST1'), true);
+		// Matching reservation ref releases cleanly
+		assert.equal(store.releaseVoucherReservation('RSVTEST1', 'rsv_abc'), true);
+		assert.equal(store.isVoucherRedeemed('RSVTEST1'), false);
+	});
+
+	it('enforces ADMIN_API_KEY on /metrics/pilot when configured', async () => {
+		const savedKey = process.env.ADMIN_API_KEY;
+		process.env.ADMIN_API_KEY = 'secret-admin-key-test';
+		try {
+			const unauth = await fetch(`${baseUrl}/metrics/pilot`);
+			assert.equal(unauth.status, 401);
+			const bad = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { Authorization: 'Bearer wrong-key' },
+			});
+			assert.equal(bad.status, 401);
+			const ok = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { Authorization: 'Bearer secret-admin-key-test' },
+			});
+			assert.equal(ok.status, 200);
+		} finally {
+			if (savedKey === undefined) delete process.env.ADMIN_API_KEY;
+			else process.env.ADMIN_API_KEY = savedKey;
+		}
 	});
 });
