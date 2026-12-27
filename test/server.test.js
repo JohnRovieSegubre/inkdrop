@@ -1380,3 +1380,95 @@ describe('Sprint 2 Part 2: SQLite WAL, Telemetry Heartbeat & Phone-Only Express 
 		}
 	});
 });
+
+describe('True-to-Paper Mobile Print Preview & Tier 1 Print-Edit Controls', () => {
+	it('parses page ranges accurately and rejects out-of-range or malformed tokens', () => {
+		const { parsePageRange } = require('../preview');
+		assert.deepEqual(parsePageRange('All', 4), { valid: true, normalized: 'all', pages: [1, 2, 3, 4], pageCount: 4 });
+		assert.deepEqual(parsePageRange('1-2, 4, 2', 5), { valid: true, normalized: '1,2,4', pages: [1, 2, 4], pageCount: 3 });
+		assert.equal(parsePageRange('1-6', 4).valid, false);
+		assert.equal(parsePageRange('3-2', 4).valid, false);
+		assert.equal(parsePageRange('abc', 4).valid, false);
+	});
+
+	it('subsets pages and applies 90-degree rotation via applyTier1EditsToPdf', async () => {
+		const { applyTier1EditsToPdf } = require('../preview');
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const bytes = Buffer.from(await doc.save());
+
+		const edited = await applyTier1EditsToPdf(bytes, { pageRange: '1,3', rotationDeg: 90 });
+		assert.equal(edited.pageCount, 2);
+		assert.deepEqual(edited.selectedPages, [1, 3]);
+		const outDoc = await PDFDocument.load(edited.buffer);
+		assert.equal(outDoc.getPageCount(), 2);
+		assert.equal(outDoc.getPage(0).getRotation().angle, 90);
+	});
+
+	it('auth-scopes GET /preview/:code/:page with constant-time previewToken, no-store cache, and recalculates price for pageRange', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'preview-test.pdf');
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(upRes.status, 200);
+		const { printCode, previewToken } = await upRes.json();
+		assert.ok(previewToken && previewToken.length === 32);
+
+		// Missing token -> 403
+		const noTok = await fetch(`${baseUrl}/preview/${printCode}/1`);
+		assert.equal(noTok.status, 403);
+
+		// Wrong token -> 403
+		const badTok = await fetch(`${baseUrl}/preview/${printCode}/1?token=00000000000000000000000000000000`);
+		assert.equal(badTok.status, 403);
+
+		// Out-of-range page -> 400
+		const badPage = await fetch(`${baseUrl}/preview/${printCode}/9?token=${previewToken}`);
+		assert.equal(badPage.status, 400);
+
+		// Valid token -> 200 image/png with strict no-store cache header
+		const okPrev = await fetch(`${baseUrl}/preview/${printCode}/1?token=${previewToken}&rot=90&fit=fit&orient=portrait&paper=letter`);
+		assert.equal(okPrev.status, 200);
+		assert.match(okPrev.headers.get('content-type') || '', /image\/png/i);
+		assert.match(okPrev.headers.get('cache-control') || '', /no-store/i);
+		assert.equal(okPrev.headers.get('x-content-type-options'), 'nosniff');
+		const pngBuf = Buffer.from(await okPrev.arrayBuffer());
+		assert.ok(pngBuf.length > 100);
+
+		// Page range pricing recalculation: 1 page B&W = 109c + 5c GST = 114c (vs 3 pages = 159c + 8c GST = 167c)
+		const piRes = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				printCode,
+				copies: 1,
+				isColor: false,
+				paperSize: 'letter',
+				isDuplex: true,
+				pageRange: '2',
+				rotationDeg: 90,
+				fitMode: 'fill',
+				orientation: 'portrait',
+				previewConfirmed: true,
+			}),
+		});
+		assert.equal(piRes.status, 200);
+		const piBody = await piRes.json();
+		assert.equal(piBody.subtotalCents, 109);
+		assert.equal(piBody.taxCents, 5);
+		assert.equal(piBody.totalCents, 114);
+
+		// DOM hooks exist in index.html
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		for (const id of ['paper-sheet', 'paper-preview-img', 'duplex-badge', 'prev-page-btn', 'next-page-btn', 'rotate-left-btn', 'rotate-right-btn', 'exp-fit-mode', 'exp-orientation', 'crop-warning', 'exp-page-range', 'exp-preview-confirm']) {
+			assert.match(indexHtml, new RegExp(`id=["']${id}["']`));
+		}
+	});
+});

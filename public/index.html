@@ -131,6 +131,47 @@
                     <span>Double-sided</span>
                 </label>
             </div>
+            <div id="paper-preview-wrap" class="paper-preview-wrap" aria-label="True-to-paper print preview">
+                <div id="paper-sheet" class="paper-sheet">
+                    <span id="duplex-badge" class="duplex-badge" hidden>Front / Back</span>
+                    <div class="paper-margin-frame">
+                        <img id="paper-preview-img" class="paper-preview-img is-bw" alt="True-to-paper print preview" />
+                    </div>
+                </div>
+                <div class="preview-pager">
+                    <button type="button" id="prev-page-btn" class="btn btn-secondary pager-btn" aria-label="Previous page">&larr;</button>
+                    <span id="preview-page-label">Page 1 of 1</span>
+                    <button type="button" id="next-page-btn" class="btn btn-secondary pager-btn" aria-label="Next page">&rarr;</button>
+                </div>
+            </div>
+            <div class="tier1-row">
+                <button type="button" id="rotate-left-btn" class="btn btn-secondary tier1-btn">&#8634; Rotate Left</button>
+                <button type="button" id="rotate-right-btn" class="btn btn-secondary tier1-btn">&#8635; Rotate Right</button>
+            </div>
+            <div class="preview-grid">
+                <label class="preview-field">Fit Mode
+                    <select id="exp-fit-mode" class="preview-input">
+                        <option value="fit">Fit to page (no crop)</option>
+                        <option value="fill">Fill page (may crop)</option>
+                    </select>
+                </label>
+                <label class="preview-field">Orientation
+                    <select id="exp-orientation" class="preview-input">
+                        <option value="auto">Auto</option>
+                        <option value="portrait">Portrait</option>
+                        <option value="landscape">Landscape</option>
+                    </select>
+                </label>
+            </div>
+            <p id="crop-warning" class="crop-warning" role="alert" hidden>Fill mode may crop the edges of your photo or page.</p>
+            <label class="preview-field">Page Range (e.g. All or 1-2, 4)
+                <input type="text" id="exp-page-range" class="preview-input" value="All" placeholder="All" autocomplete="off" />
+            </label>
+            <p id="exp-page-range-error" class="hint message-error" hidden></p>
+            <label class="preview-confirm-row">
+                <input type="checkbox" id="exp-preview-confirm" />
+                <span>Looks good &mdash; confirm layout before paying</span>
+            </label>
             <div id="exp-voucher-section" hidden>
                 <label for="exp-voucher-input" class="preview-field">Promo / Voucher Code (optional)</label>
                 <div class="voucher-row">
@@ -233,6 +274,102 @@
         const expDoneBox = document.getElementById('exp-done-box');
         const expReceiptRef = document.getElementById('exp-receipt-ref');
         const expReceiptLink = document.getElementById('exp-receipt-link');
+        const paperSheet = document.getElementById('paper-sheet');
+        const paperPreviewImg = document.getElementById('paper-preview-img');
+        const duplexBadge = document.getElementById('duplex-badge');
+        const prevPageBtn = document.getElementById('prev-page-btn');
+        const nextPageBtn = document.getElementById('next-page-btn');
+        const previewPageLabel = document.getElementById('preview-page-label');
+        const rotateLeftBtn = document.getElementById('rotate-left-btn');
+        const rotateRightBtn = document.getElementById('rotate-right-btn');
+        const expFitMode = document.getElementById('exp-fit-mode');
+        const expOrientation = document.getElementById('exp-orientation');
+        const cropWarning = document.getElementById('crop-warning');
+        const expPageRange = document.getElementById('exp-page-range');
+        const expPageRangeError = document.getElementById('exp-page-range-error');
+        const expPreviewConfirm = document.getElementById('exp-preview-confirm');
+
+        let previewPageNum = 1;
+        let previewRotationDeg = 0;
+
+        function parseClientPageRange(raw, totalPages) {
+            const total = Math.max(1, Number(totalPages) || 1);
+            const text = String(raw || '').trim();
+            if (!text || text.toLowerCase() === 'all') {
+                return { valid: true, pages: Array.from({ length: total }, (_, i) => i + 1), pageCount: total };
+            }
+            const parts = text.split(',').map((s) => s.trim()).filter(Boolean);
+            const set = new Set();
+            for (const part of parts) {
+                const sm = /^(\d+)$/.exec(part);
+                const rm = /^(\d+)\s*-\s*(\d+)$/.exec(part);
+                if (sm) {
+                    const p = Number(sm[1]);
+                    if (p < 1 || p > total) return { valid: false, error: `Page ${part} out of range (1-${total}).` };
+                    set.add(p);
+                } else if (rm) {
+                    const a = Number(rm[1]);
+                    const b = Number(rm[2]);
+                    if (a < 1 || b < 1 || a > b || b > total) return { valid: false, error: `Invalid range "${part}" (1-${total}).` };
+                    for (let i = a; i <= b; i += 1) set.add(i);
+                } else {
+                    return { valid: false, error: `Invalid token "${part}". Use All or e.g. 1-2, 4.` };
+                }
+            }
+            const pages = Array.from(set).sort((a, b) => a - b);
+            return pages.length > 0 ? { valid: true, pages, pageCount: pages.length } : { valid: false, error: 'Select at least 1 page.' };
+        }
+
+        function refreshPaperPreview() {
+            if (!currentUpload) return;
+            const total = currentUpload.numPages || 1;
+            const isLegal = expPaperSelect.value === 'legal';
+            const orient = expOrientation.value;
+            const isColor = expColorSelect.value === 'color';
+            const fit = expFitMode.value;
+
+            paperSheet.classList.toggle('is-legal', isLegal);
+            paperSheet.classList.toggle('is-landscape', orient === 'landscape');
+            paperPreviewImg.classList.toggle('is-bw', !isColor);
+            paperPreviewImg.classList.toggle('is-fill', fit === 'fill');
+            cropWarning.hidden = fit !== 'fill';
+
+            const range = parseClientPageRange(expPageRange.value, total);
+            if (!range.valid) {
+                expPageRangeError.textContent = range.error;
+                expPageRangeError.hidden = false;
+            } else {
+                expPageRangeError.hidden = true;
+            }
+            const activePages = range.valid ? range.pages : Array.from({ length: total }, (_, i) => i + 1);
+            if (previewPageNum < 1) previewPageNum = 1;
+            if (previewPageNum > total) previewPageNum = total;
+
+            const showDuplex = expDuplexCheck.checked && activePages.length > 1;
+            duplexBadge.hidden = !showDuplex;
+            if (showDuplex) {
+                const idx = Math.max(0, activePages.indexOf(previewPageNum));
+                const sheetNum = Math.floor(idx / 2) + 1;
+                const totalSheets = Math.ceil(activePages.length / 2);
+                const side = idx % 2 === 0 ? 'Front' : 'Back';
+                duplexBadge.textContent = `${side} · Sheet ${sheetNum}/${totalSheets}`;
+            }
+
+            previewPageLabel.textContent = `Page ${previewPageNum} of ${total}`;
+            prevPageBtn.disabled = previewPageNum <= 1;
+            nextPageBtn.disabled = previewPageNum >= total;
+
+            if (currentUpload.previewToken) {
+                const qs = new URLSearchParams({
+                    token: currentUpload.previewToken,
+                    rot: String(previewRotationDeg),
+                    fit,
+                    orient,
+                    paper: isLegal ? 'legal' : 'letter',
+                });
+                paperPreviewImg.src = `/preview/${encodeURIComponent(currentUpload.printCode)}/${previewPageNum}?${qs.toString()}`;
+            }
+        }
 
         let maxUploadMb = 25;
         let jobTtlMinutes = 120;
@@ -304,7 +441,9 @@
 
         function updateExpressQuote() {
             if (!currentUpload || !activePricing) return;
-            const numPages = currentUpload.numPages || 1;
+            const totalPages = currentUpload.numPages || 1;
+            const rangeInfo = parseClientPageRange(expPageRange.value, totalPages);
+            const numPages = rangeInfo.valid ? rangeInfo.pageCount : totalPages;
             expDuplexCheck.disabled = numPages <= 1;
             if (numPages <= 1) expDuplexCheck.checked = false;
             const q = computeQuote(
@@ -352,6 +491,14 @@
             expDoneBox.hidden = true;
             expReceiptRef.textContent = '';
             expReceiptLink.hidden = true;
+            previewPageNum = 1;
+            previewRotationDeg = 0;
+            expFitMode.value = 'fit';
+            expOrientation.value = 'auto';
+            expPageRange.value = 'All';
+            expPageRangeError.hidden = true;
+            cropWarning.hidden = true;
+            expPreviewConfirm.checked = false;
             expPayPrintBtn.hidden = false;
             expPayPrintBtn.disabled = false;
         }
@@ -383,7 +530,36 @@
                 expStripeBox.hidden = true;
                 expPayPrintBtn.hidden = false;
                 updateExpressQuote();
+                refreshPaperPreview();
             });
+        });
+
+        prevPageBtn.addEventListener('click', () => {
+            if (previewPageNum > 1) {
+                previewPageNum -= 1;
+                refreshPaperPreview();
+            }
+        });
+        nextPageBtn.addEventListener('click', () => {
+            if (currentUpload && previewPageNum < (currentUpload.numPages || 1)) {
+                previewPageNum += 1;
+                refreshPaperPreview();
+            }
+        });
+        rotateLeftBtn.addEventListener('click', () => {
+            previewRotationDeg = (previewRotationDeg + 270) % 360;
+            refreshPaperPreview();
+        });
+        rotateRightBtn.addEventListener('click', () => {
+            previewRotationDeg = (previewRotationDeg + 90) % 360;
+            refreshPaperPreview();
+        });
+        [expFitMode, expOrientation].forEach((el) => {
+            el.addEventListener('change', refreshPaperPreview);
+        });
+        expPageRange.addEventListener('input', () => {
+            updateExpressQuote();
+            refreshPaperPreview();
         });
 
         expVoucherApply.addEventListener('click', async () => {
@@ -464,6 +640,17 @@
 
         expPayPrintBtn.addEventListener('click', async () => {
             if (!currentUpload) return;
+            const rangeCheck = parseClientPageRange(expPageRange.value, currentUpload.numPages || 1);
+            if (!rangeCheck.valid) {
+                expMessage.textContent = rangeCheck.error;
+                expMessage.className = 'message message-error';
+                return;
+            }
+            if (!expPreviewConfirm.checked) {
+                expMessage.textContent = 'Please check "Looks good — confirm layout before paying" first.';
+                expMessage.className = 'message message-error';
+                return;
+            }
             expPayPrintBtn.disabled = true;
             expMessage.textContent = 'Preparing payment...';
             expMessage.className = 'message message-info';
@@ -477,6 +664,11 @@
                         isColor: expColorSelect.value === 'color',
                         paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
                         isDuplex: expDuplexCheck.checked,
+                        pageRange: expPageRange.value.trim() || 'all',
+                        rotationDeg: previewRotationDeg,
+                        fitMode: expFitMode.value,
+                        orientation: expOrientation.value,
+                        previewConfirmed: expPreviewConfirm.checked,
                         voucherCode: appliedVoucher ? appliedVoucher.voucherCode : undefined,
                     }),
                 });
@@ -745,6 +937,7 @@
                     printCode: result.printCode,
                     numPages: result.numPages || 1,
                     originalName: result.originalName || file.name,
+                    previewToken: result.previewToken || null,
                 };
                 printCodeDisplay.textContent = result.printCode;
                 uploadedFilenameDisplay.textContent = currentUpload.originalName;
@@ -755,6 +948,7 @@
                 }
                 resetExpressState();
                 updateExpressQuote();
+                refreshPaperPreview();
                 copyFeedback.textContent = '';
                 startExpiryCountdown(jobTtlMinutes);
 

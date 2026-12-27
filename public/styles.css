@@ -816,6 +816,128 @@ button, input, select, textarea {
   text-decoration: none;
 }
 
+/* --- True-to-Paper Mobile Print Preview & Tier 1 Controls --- */
+.paper-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.75rem;
+  background: var(--gray-100);
+  border-radius: 10px;
+  border: 1px solid var(--gray-200);
+}
+.paper-sheet {
+  position: relative;
+  width: 100%;
+  max-width: 240px;
+  aspect-ratio: 8.5 / 11;
+  background: #ffffff;
+  border-radius: 3px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.12);
+  padding: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  transition: aspect-ratio 0.18s ease, max-width 0.18s ease;
+}
+.paper-sheet.is-legal {
+  aspect-ratio: 8.5 / 14;
+}
+.paper-sheet.is-landscape {
+  max-width: 300px;
+  aspect-ratio: 11 / 8.5;
+}
+.paper-sheet.is-legal.is-landscape {
+  aspect-ratio: 14 / 8.5;
+}
+.paper-margin-frame {
+  width: 100%;
+  height: 100%;
+  border: 1px dashed #cbd5e1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #ffffff;
+}
+.paper-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  transition: filter 0.15s ease;
+}
+.paper-preview-img.is-fill {
+  object-fit: cover;
+}
+.paper-preview-img.is-bw {
+  filter: grayscale(1) contrast(1.06);
+}
+.duplex-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: #1e293b;
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  letter-spacing: 0.02em;
+}
+.preview-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  font-size: 0.8rem;
+  color: var(--gray-700);
+}
+.pager-btn {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.82rem;
+}
+.tier1-row {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.tier1-btn {
+  flex: 1;
+  min-height: 38px;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.82rem;
+}
+.crop-warning {
+  font-size: 0.78rem;
+  color: var(--amber-700);
+  background: var(--amber-50);
+  border: 1px solid var(--orange-100);
+  border-radius: 8px;
+  padding: 0.45rem 0.65rem;
+}
+.preview-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--gray-800);
+  background: var(--white);
+  border: 1px solid var(--gray-300);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  cursor: pointer;
+}
+.preview-confirm-row input[type="checkbox"] {
+  width: 1.15rem;
+  height: 1.15rem;
+  accent-color: var(--brand-orange);
+
 /* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
 .office-guide {
   text-align: left;

@@ -68,6 +68,9 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 
 	let lastLegacyMtimeMs = 0;
 
+	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
+	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
+
 	function rowToJob(row) {
 		if (!row) return null;
 		const job = {
@@ -94,6 +97,10 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			try { job.amountBreakdown = JSON.parse(row.amount_breakdown_json); } catch (_) {}
 		}
 		if (row.voucher_code) job.voucherCode = row.voucher_code;
+		if (row.preview_token) job.previewToken = row.preview_token;
+		if (row.tier1_edits_json) {
+			try { job.tier1Edits = JSON.parse(row.tier1_edits_json); } catch (_) {}
+		}
 		if (row.preferred_options_json) {
 			try { job.preferredOptions = JSON.parse(row.preferred_options_json); } catch (_) {}
 		}
@@ -106,12 +113,13 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			paid, payment_authorized, printed, paid_at, payment_intent_id,
 			payment_reference, pi_attempt, expired_unprinted, preauth_voided_at,
 			last_payment_event, print_options_json, amount_breakdown_json, voucher_code,
-			preferred_options_json
+			preview_token, tier1_edits_json, preferred_options_json
 		) VALUES (
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?, ?, ?
+			?, ?, ?, ?,
+			?, ?, ?
 		)
 		ON CONFLICT(print_code) DO UPDATE SET
 			filename = excluded.filename,
@@ -132,6 +140,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			print_options_json = excluded.print_options_json,
 			amount_breakdown_json = excluded.amount_breakdown_json,
 			voucher_code = excluded.voucher_code,
+			preview_token = excluded.preview_token,
+			tier1_edits_json = excluded.tier1_edits_json,
 			preferred_options_json = excluded.preferred_options_json
 	`);
 
@@ -156,6 +166,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			job.printOptions ? JSON.stringify(job.printOptions) : null,
 			job.amountBreakdown ? JSON.stringify(job.amountBreakdown) : null,
 			job.voucherCode ? String(job.voucherCode) : null,
+			job.previewToken ? String(job.previewToken) : null,
+			job.tier1Edits ? JSON.stringify(job.tier1Edits) : null,
 			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null
 		);
 	}
