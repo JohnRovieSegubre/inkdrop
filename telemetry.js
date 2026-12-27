@@ -28,6 +28,8 @@ function signTelemetryPayload(bodyStr, secret) {
 async function collectTelemetry({
 	checkPrinterReadyFn,
 	uploadsDir,
+	kioskId = process.env.KIOSK_ID || null,
+	venueName = process.env.VENUE_NAME || null,
 	lowTonerPct = 15,
 	lowDiskPct = 10,
 } = {}) {
@@ -83,6 +85,8 @@ async function collectTelemetry({
 
 	return {
 		ts: new Date().toISOString(),
+		kioskId: kioskId ? String(kioskId).trim() : null,
+		venueName: venueName ? String(venueName).trim() : null,
 		status: alerts.length > 0 ? 'degraded' : 'ok',
 		alerts,
 		uptimeSec: Math.round(process.uptime()),
@@ -103,6 +107,7 @@ function createHeartbeatDispatcher({
 	webhookUrl = '',
 	webhookSecret = '',
 	debounceMs = 15 * 60 * 1000,
+	timeoutMs = 10000,
 	fetchImpl = (...args) => globalThis.fetch(...args),
 } = {}) {
 	let lastSentAt = 0;
@@ -130,15 +135,22 @@ function createHeartbeatDispatcher({
 		}
 
 		try {
+			const signal = (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
+				? AbortSignal.timeout(timeoutMs)
+				: undefined;
 			const resp = await fetchImpl(url, {
 				method: 'POST',
 				headers,
 				body: bodyStr,
+				...(signal ? { signal } : {}),
 			});
 			lastSentAt = nowMs;
 			lastAlertKey = alertKey;
 			return { sent: true, status: resp.status, ok: resp.ok, alertKey, signed: Boolean(sig) };
 		} catch (err) {
+			if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+				return { sent: false, reason: 'timeout', error: err.message };
+			}
 			return { sent: false, reason: 'network_error', error: err.message };
 		}
 	}

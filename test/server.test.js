@@ -21,6 +21,8 @@ process.env.LOOKUP_RATE_LIMIT = '100';
 process.env.UPLOAD_RATE_LIMIT = '100';
 process.env.PAYMENT_RATE_LIMIT = '100';
 process.env.SUPPORT_CONTACT = 'desk@inkdrop.local';
+process.env.BUSINESS_TAX_ID = '123456789RT0001';
+process.env.TAX_RATE_BPS = '500';
 
 const {
 	app,
@@ -38,6 +40,8 @@ const {
 	fitImageToPaper,
 	refitPdfForPaper,
 	formatPaymentReference,
+	clearPrinterStatusCache,
+	checkRequestedCapabilities,
 } = require('../server');
 
 let server;
@@ -906,14 +910,14 @@ describe('PR #6: Trust copy, semantic tokens, orphan sweep, zero-PII audit & pil
 		assert.doesNotMatch(rawAudit, /printCode/, 'Audit log must not contain print codes');
 	});
 
-	it('serves aggregated zero-PII pilot metrics at GET /metrics/pilot', async () => {
+	it('serves aggregated zero-PII pilot metrics at GET /metrics/pilot (excluding mock payments from CRA totals)', async () => {
 		const r = await fetch(`${baseUrl}/metrics/pilot`);
 		assert.equal(r.status, 200);
 		const m = await r.json();
-		assert.ok(m.completedJobs >= 3, 'Should count completed print jobs from earlier tests');
-		assert.ok(m.totalPagesPrinted >= 3);
-		assert.ok(m.grossTotalCents > 0);
-		assert.ok(m.avgTicketCents > 0);
+		assert.equal(m.completedJobs, 0, 'MOCK_PAYMENTS runs must be excluded from live CRA totals');
+		assert.ok(m.mockJobsExcluded >= 3, 'Should count excluded mock print jobs');
+		assert.equal(typeof m.uploadedJobs, 'number', 'Should expose zero-PII uploadedJobs count');
+		assert.equal(typeof m.uploadToPaidConversionRate, 'number');
 		assert.ok(m.deletionEvents >= 1);
 		assert.equal(m.deletionByReason.orphan_sweep >= 1, true);
 		assert.equal(m.deletionByReason.printed >= 1, true);
@@ -1072,11 +1076,11 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		assert.equal(sweepRes.voided, 1);
 		assert.deepEqual(cancelledIds, ['pi_live_stuck_test_1']);
 
-		const updated = JSON.parse(fs.readFileSync(process.env.INKDROP_CODES_FILE, 'utf8'));
-		assert.equal(updated['888777'].paymentAuthorized, false);
+		const updated = store.readAllJobs();
+		assert.equal(Boolean(updated['888777'].paymentAuthorized), false);
 		assert.equal(updated['888777'].lastPaymentEvent, 'preauth_auto_voided');
 		delete updated['888777'];
-		fs.writeFileSync(process.env.INKDROP_CODES_FILE, JSON.stringify(updated, null, 2), 'utf8');
+		store.writeAllJobs(updated);
 	});
 
 	it('ships printable zero-CDN placard.html and phone-side pricing preview + HEIC accept on index.html', () => {
@@ -1583,3 +1587,164 @@ describe('PR #9/#10 QA Blocker Fixes', () => {
 		assert.ok(vb && Number(vb[1]) >= 45, `expected Version 6 QR SVG (>=45), got ${vb ? vb[0] : 'null'}`);
 	});
 });
+
+describe('Backend Hardening P0/P1 Regressions', () => {
+	it('guards GET /metrics/pilot and GET /telemetry with ADMIN_API_KEY and loopback-only fallback', async () => {
+		const prevKey = process.env.ADMIN_API_KEY;
+		try {
+			// Without ADMIN_API_KEY, spoofed X-Forwarded-For must be rejected with 403
+			delete process.env.ADMIN_API_KEY;
+			const proxied = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { 'X-Forwarded-For': '203.0.113.10' },
+			});
+			assert.equal(proxied.status, 403);
+
+			// With ADMIN_API_KEY set, missing or wrong token returns 401
+			process.env.ADMIN_API_KEY = 'super-secret-pilot-key';
+			const unauthMetrics = await fetch(`${baseUrl}/metrics/pilot`);
+			assert.equal(unauthMetrics.status, 401);
+			const unauthTelemetry = await fetch(`${baseUrl}/telemetry`);
+			assert.equal(unauthTelemetry.status, 401);
+			const badKey = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { Authorization: 'Bearer wrong-key' },
+			});
+			assert.equal(badKey.status, 401);
+
+			// Valid Bearer token succeeds
+			const okMetrics = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { Authorization: 'Bearer super-secret-pilot-key' },
+			});
+			assert.equal(okMetrics.status, 200);
+			const okTelemetry = await fetch(`${baseUrl}/telemetry`, {
+				headers: { 'x-admin-api-key': 'super-secret-pilot-key' },
+			});
+			assert.equal(okTelemetry.status, 200);
+		} finally {
+			if (prevKey === undefined) delete process.env.ADMIN_API_KEY;
+			else process.env.ADMIN_API_KEY = prevKey;
+		}
+	});
+
+	it('defaults TAX_RATE_BPS to 0 when BUSINESS_TAX_ID is blank (unregistered GST guard)', () => {
+		const { execFileSync } = require('node:child_process');
+		const out = execFileSync(
+			process.execPath,
+			['-e', "const s = require('./server'); console.log(JSON.stringify(s.calculateAmountCents({ numPages: 1, copies: 1, color: false, duplex: false, paperSize: 'Letter' })));"],
+			{
+				cwd: path.join(__dirname, '..'),
+				env: {
+					...process.env,
+					MOCK_PAYMENTS: 'true',
+					BUSINESS_TAX_ID: '',
+					TAX_RATE_BPS: '',
+					INKDROP_DB_FILE: path.join(tmpRoot, 'unreg-gst.sqlite'),
+					INKDROP_CODES_FILE: path.join(tmpRoot, 'unreg-gst.json'),
+				},
+			}
+		).toString().trim();
+		const parsed = JSON.parse(out.split('\n').pop());
+		assert.equal(parsed.taxCents, 0);
+	});
+
+	it('rejects unsupported printer capabilities with checkRequestedCapabilities', () => {
+		const cap = { colorSupported: false, duplexSupported: false, legalSupported: false };
+		const rColor = checkRequestedCapabilities(cap, { isColor: true, isDuplex: false, paperSize: 'letter' });
+		assert.equal(rColor.ok, false);
+		assert.match(rColor.reason, /color/i);
+		const rDuplex = checkRequestedCapabilities(cap, { isColor: false, isDuplex: true, paperSize: 'letter' });
+		assert.equal(rDuplex.ok, false);
+		assert.match(rDuplex.reason, /duplex/i);
+		const rLegal = checkRequestedCapabilities(cap, { isColor: false, isDuplex: false, paperSize: 'legal' });
+		assert.equal(rLegal.ok, false);
+		assert.match(rLegal.reason, /legal/i);
+		const rOk = checkRequestedCapabilities(cap, { isColor: false, isDuplex: false, paperSize: 'letter' });
+		assert.equal(rOk.ok, true);
+		assert.equal(rOk.reason, null);
+	});
+
+	it('persists capturePending, printedAt, lastCaptureError, and voucherReservationRef in SQLite', () => {
+		const now = Date.now();
+		store.upsertJob('777001', {
+			filename: 'cap-pending.pdf',
+			originalName: 'cap-pending.pdf',
+			numPages: 2,
+			createdAt: now,
+			printed: true,
+			printedAt: now,
+			capturePending: true,
+			lastCaptureError: 'network timeout',
+			voucherReservationRef: 'res:777001',
+		});
+		const loaded = store.readAllJobs()['777001'];
+		assert.equal(loaded.capturePending, true);
+		assert.equal(loaded.printedAt, now);
+		assert.equal(loaded.lastCaptureError, 'network timeout');
+		assert.equal(loaded.voucherReservationRef, 'res:777001');
+		const all = store.readAllJobs();
+		delete all['777001'];
+		store.writeAllJobs(all);
+	});
+
+	it('renders Original Subtotal and Promo row on /receipt/:ref and includes kioskId/venueName in telemetry', async () => {
+		clearPrinterStatusCache();
+		recordReceipt({
+			ref: 'VCH999',
+			paidAt: Date.now(),
+			numPages: 1,
+			copies: 1,
+			color: false,
+			duplex: false,
+			paperSize: 'Letter',
+			rawSubtotalCents: 100,
+			discountCents: 100,
+			voucherCode: 'FREE100',
+			subtotalCents: 0,
+			taxCents: 0,
+			totalCents: 0,
+			currency: 'cad',
+			isVoucher: true,
+		});
+		const r = await fetch(`${baseUrl}/receipt/VCH999`);
+		assert.equal(r.status, 200);
+		const html = await r.text();
+		assert.match(html, /Original Subtotal/);
+		assert.match(html, /Promo \(FREE100\)/);
+
+		const { collectTelemetry } = require('../telemetry');
+		const t = await collectTelemetry({ kioskId: 'kiosk-yk-1', venueName: 'Yellowknife Library', checkPrinterReadyFn: async () => ({ ready: true, mode: 'simulate', reasons: [], fatalReasons: [] }) });
+		assert.equal(t.kioskId, 'kiosk-yk-1');
+		assert.equal(t.venueName, 'Yellowknife Library');
+	});
+
+	it('auto-waives 1-49 cent post-voucher balance into free voucher bypass', async () => {
+		// SAVE100 is 100 cents off; a 1-page color print is 125 cents? Check B&W 1-page = 100 cents, 2-page B&W = 125 cents -> 25 cents left (<50c)
+		const pdfDoc = await PDFDocument.create();
+		pdfDoc.addPage([612, 792]);
+		pdfDoc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await pdfDoc.save());
+		const fd = new FormData();
+		fd.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'waive-test.pdf');
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd });
+		assert.equal(upRes.status, 200);
+		const { printCode } = await upRes.json();
+
+		const piRes = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				printCode,
+				copies: 1,
+				isColor: false,
+				isDuplex: false,
+				paperSize: 'letter',
+				voucherCode: 'SAVE100',
+			}),
+		});
+		assert.equal(piRes.status, 200);
+		const piData = await piRes.json();
+		assert.equal(piData.freeVoucher, true);
+		assert.ok(piData.waivedRemainderCents >= 1 && piData.waivedRemainderCents < 50, `Expected waivedRemainderCents in 1..49, got ${piData.waivedRemainderCents}`);
+		assert.equal(piData.totalCents, 0);
+	});
+});
+
