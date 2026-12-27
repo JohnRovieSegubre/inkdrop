@@ -426,6 +426,10 @@ function cleanupExpiredJobs() {
 				}
 			}
 		}
+	} catch (e) {
+		console.warn('Orphan sweep warning:', e.message);
+	}
+
 	// Staging orphan sweep: remove crash-orphaned multer staging files older than 15 minutes
 	const uploadStagingDir = path.join(uploadsDir, '.tmp');
 	const STAGING_ORPHAN_MAX_MS = 15 * 60 * 1000;
