@@ -24,6 +24,11 @@ const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
 const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
 const { createStore } = require('./db');
+const { parsePromoVouchers, formatPaymentReference, calculateAmountCents: computeAmountCents } = require('./lib/billing');
+const { sanitizeOriginalName, hasPdfMagicBytes, hasHeifMagicBytes, isHeifMimeOrExt, OFFICE_DOC_EXTS, isImageFile } = require('./lib/edgeStorage');
+const { renderReceiptHtml } = require('./lib/receiptTemplate');
+const { securityHeadersMiddleware } = require('./middleware/auth');
+const { createRateLimiter } = require('./middleware/rateLimit');
 const {
 	generatePreviewToken,
 	timingSafeTokenMatch,
@@ -101,39 +106,6 @@ const HEARTBEAT_DEBOUNCE_SEC = Math.max(0, parsePositiveInt(process.env.HEARTBEA
 const HEARTBEAT_LOW_TONER_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_TONER_PCT, 15));
 const HEARTBEAT_LOW_DISK_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_DISK_PCT, 10));
 
-function parsePromoVouchers(raw) {
-	const map = new Map();
-	const text = String(raw || '').trim();
-	if (!text) return map;
-	if (text.startsWith('{')) {
-		try {
-			const obj = JSON.parse(text);
-			for (const [k, v] of Object.entries(obj)) {
-				const code = String(k || '').trim().toUpperCase();
-				if (!/^[A-Z0-9_-]{3,32}$/.test(code)) continue;
-				if (v && typeof v === 'object') {
-					if (v.type === 'percent' && Number(v.pct) > 0) map.set(code, { code, type: 'percent', value: Math.min(100, Number(v.pct)) });
-					else if (v.type === 'fixed' && Number(v.cents) > 0) map.set(code, { code, type: 'fixed', value: Math.round(Number(v.cents)) });
-				}
-			}
-			return map;
-		} catch (_) { return map; }
-	}
-	for (const pair of text.split(',')) {
-		const [rawCode, rawVal] = pair.split(':').map((s) => String(s || '').trim());
-		const code = rawCode.toUpperCase();
-		if (!/^[A-Z0-9_-]{3,32}$/.test(code) || !rawVal) continue;
-		if (rawVal.endsWith('%')) {
-			const pct = parseFloat(rawVal.slice(0, -1));
-			if (Number.isFinite(pct) && pct > 0) map.set(code, { code, type: 'percent', value: Math.min(100, pct) });
-		} else {
-			const cents = parseInt(rawVal, 10);
-			if (Number.isFinite(cents) && cents > 0) map.set(code, { code, type: 'fixed', value: cents });
-		}
-	}
-	return map;
-}
-
 function getConfiguredVouchers() {
 	return parsePromoVouchers(process.env.PROMO_VOUCHERS);
 }
@@ -148,26 +120,7 @@ const MAX_COPIES = 99;
 const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
 
 // Baseline security headers
-app.use((req, res, next) => {
-	res.setHeader('X-Content-Type-Options', 'nosniff');
-	res.setHeader('X-Frame-Options', 'DENY');
-	res.setHeader('Referrer-Policy', 'no-referrer');
-	res.setHeader(
-		'Content-Security-Policy',
-		[
-			"default-src 'self'",
-			"script-src 'self' 'unsafe-inline' https://js.stripe.com",
-			"style-src 'self' 'unsafe-inline'",
-			"img-src 'self' data: blob:",
-			"connect-src 'self' https://api.stripe.com",
-			"frame-src https://js.stripe.com https://hooks.stripe.com",
-			"object-src 'none'",
-			"base-uri 'self'",
-			"frame-ancestors 'none'",
-		].join('; ')
-	);
-	next();
-});
+app.use(securityHeadersMiddleware);
 
 // Stripe webhook MUST use raw body BEFORE express.json() parses the payload
 app.post('/webhooks/stripe', express.raw({ type: 'application/json', limit: '1mb' }), (req, res) => {
@@ -328,15 +281,6 @@ function findReceiptByRef(ref) {
 	return null;
 }
 
-function escapeHtml(value) {
-	return String(value ?? '')
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;')
-		.replace(/'/g, '&#39;');
-}
-
 function readJsonLines(filePath) {
 	try {
 		if (!fs.existsSync(filePath)) return [];
@@ -364,74 +308,12 @@ const upload = multer({
 	limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
 });
 
-// simple in-memory sliding-window rate limiters (per IP / 5 min)
-const RATE_WINDOW_MS = 5 * 60 * 1000;
-function createRateLimiter(maxHits, windowMs = RATE_WINDOW_MS) {
-	const hitsMap = new Map();
-	return {
-		prune() {
-			const now = Date.now();
-			for (const [ip, hits] of hitsMap.entries()) {
-				const recent = hits.filter((ts) => now - ts < windowMs);
-				if (recent.length === 0) hitsMap.delete(ip);
-				else hitsMap.set(ip, recent);
-			}
-		},
-		isLimited(ip) {
-			const now = Date.now();
-			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < windowMs);
-			if (recent.length === 0) hitsMap.delete(ip);
-			else hitsMap.set(ip, recent);
-			return recent.length >= maxHits;
-		},
-		record(ip) {
-			const now = Date.now();
-			const recent = (hitsMap.get(ip) || []).filter((ts) => now - ts < windowMs);
-			recent.push(now);
-			hitsMap.set(ip, recent);
-		},
-	};
-}
-
+// per-IP sliding-window rate limiters (from middleware/rateLimit.js)
 const PREVIEW_RATE_WINDOW_MS = 15 * 60 * 1000;
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
 const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60, PREVIEW_RATE_WINDOW_MS);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
-
-// helper: sanitize uploaded display filename
-function sanitizeOriginalName(rawName, fallback) {
-	const base = path.basename(String(rawName || '')).replace(/[\r\n\t\x00-\x1f]/g, '').trim();
-	return (base || fallback).slice(0, 120);
-}
-
-// helper: verify %PDF- magic bytes
-function hasPdfMagicBytes(buffer) {
-	return Buffer.isBuffer(buffer) && buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
-}
-
-// helper: verify ISO BMFF ftyp box for HEIC/HEIF/AVIF images
-const HEIF_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'avif', 'avis']);
-function hasHeifMagicBytes(buffer) {
-	if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
-	if (buffer.subarray(4, 8).toString('ascii') !== 'ftyp') return false;
-	const majorBrand = buffer.subarray(8, 12).toString('ascii').toLowerCase();
-	return HEIF_BRANDS.has(majorBrand);
-}
-
-function isHeifMimeOrExt(mimetype, ext) {
-	return ['image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence'].includes(mimetype)
-		|| ['.heic', '.heif'].includes(ext);
-}
-
-const OFFICE_DOC_EXTS = new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pages', '.odt', '.rtf']);
-
-// helper: short human-readable receipt reference from a PaymentIntent ID
-function formatPaymentReference(piId) {
-	const cleaned = String(piId || '').replace(/[^a-zA-Z0-9]/g, '');
-	if (!cleaned) return null;
-	return cleaned.slice(-6).toUpperCase();
-}
 
 // helper: read/write jobs via crash-safe SQLite WAL store (with legacy JSON migration)
 function readCodes() {
@@ -542,10 +424,6 @@ function cleanupExpiredJobs() {
 	}
 }
 
-// Helper: check if file is an image
-function isImageFile(mimetype) {
-	return ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/webp', 'image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence'].includes(mimetype);
-}
 
 // Helper: compute orientation-aware paper dimensions and centered draw box
 function fitImageToPaper(width, height, paperSize = 'letter', marginPt = 16) {
@@ -626,52 +504,14 @@ async function refitPdfForPaper(pdfBuffer, paperSize = 'legal', marginPt = 16) {
 	return Buffer.from(await outDoc.save());
 }
 
-function calculateAmountCents({ numPages, copies, isColor, paperSize, isDuplex, voucher = null }) {
-	const effectiveDuplex = Boolean(isDuplex) && numPages > 1;
-	const firstPagePrice = isColor ? pricing.firstPageColor : pricing.firstPageBw;
-	const extraPagePrice = isColor ? pricing.color : pricing.bw;
-	let pricePerCopy = firstPagePrice + Math.max(0, numPages - 1) * extraPagePrice;
-	if (paperSize === 'legal') pricePerCopy *= pricing.legalMultiplier;
-	if (effectiveDuplex) pricePerCopy *= pricing.duplexDiscount;
-	const rawBaseCents = Math.max(Math.round(pricePerCopy * copies), MIN_CHARGE_CENTS);
-
-	let discountCents = 0;
-	if (voucher && voucher.type === 'percent') {
-		discountCents = Math.min(rawBaseCents, Math.round((rawBaseCents * Number(voucher.value || 0)) / 100));
-	} else if (voucher && voucher.type === 'fixed') {
-		discountCents = Math.min(rawBaseCents, Math.round(Number(voucher.value || 0)));
-	}
-	const baseSubtotalCents = Math.max(0, rawBaseCents - discountCents);
-
-	let subtotalCents = baseSubtotalCents;
-	let taxCents = 0;
-	let totalCents = baseSubtotalCents;
-
-	if (baseSubtotalCents > 0 && TAX_RATE_BPS > 0) {
-		if (TAX_INCLUSIVE) {
-			totalCents = baseSubtotalCents;
-			taxCents = Math.round((totalCents * TAX_RATE_BPS) / (10000 + TAX_RATE_BPS));
-			subtotalCents = totalCents - taxCents;
-		} else {
-			subtotalCents = baseSubtotalCents;
-			taxCents = Math.round((subtotalCents * TAX_RATE_BPS) / 10000);
-			totalCents = subtotalCents + taxCents;
-		}
-	}
-
-	return {
-		rawSubtotalCents: rawBaseCents,
-		discountCents,
-		subtotalCents,
-		taxCents,
-		totalCents,
-		finalAmountInCents: totalCents,
-		effectiveDuplex,
+function calculateAmountCents(params) {
+	return computeAmountCents(params, {
+		pricing,
+		minChargeCents: MIN_CHARGE_CENTS,
 		taxRateBps: TAX_RATE_BPS,
 		taxLabel: TAX_LABEL,
 		taxInclusive: TAX_INCLUSIVE,
-		voucherCode: voucher ? voucher.code : null,
-	};
+	});
 }
 
 // --- routes ---
@@ -794,44 +634,7 @@ app.get('/receipt/:ref', (req, res) => {
 	if (req.query.format === 'json') {
 		return res.json(receipt);
 	}
-	const fmtMoney = (cents) => `${String(receipt.currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
-	const taxRatePct = (Number(receipt.taxRateBps || 0) / 100).toFixed(2).replace(/\.00$/, '');
-	const modeText = `${receipt.isColor ? 'Color' : 'Black & White'}, ${receipt.paperSize === 'legal' ? 'Legal' : 'Letter'}, ${receipt.isDuplex ? 'Double-sided' : 'Single-sided'}`;
-	const bnLine = receipt.businessTaxId ? `<div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} #</span><span>${escapeHtml(receipt.businessTaxId)}</span></div>` : '';
-	const supportLine = receipt.supportContact ? `<p class="hint">Support: ${escapeHtml(receipt.supportContact)}</p>` : '';
-	const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>InkDrop Receipt ${escapeHtml(receipt.ref)}</title>
-  <link rel="stylesheet" href="/styles.css">
-</head>
-<body class="theme-light">
-  <main class="card card-upload stack-md receipt-card">
-    <div class="text-center stack-sm">
-      <h1 class="brand-title">InkDrop</h1>
-      <p class="brand-subtitle">Itemized Print Receipt</p>
-    </div>
-    <div class="receipt-rows">
-      <div class="receipt-row"><span>Reference</span><strong>${escapeHtml(receipt.ref)}</strong></div>
-      <div class="receipt-row"><span>Date (UTC)</span><span>${escapeHtml(String(receipt.ts || '').replace('T', ' ').slice(0, 19))}</span></div>
-      <div class="receipt-row"><span>Document</span><span>${Number(receipt.numPages)} page(s) &times; ${Number(receipt.copies)} cop${Number(receipt.copies) === 1 ? 'y' : 'ies'}</span></div>
-      <div class="receipt-row"><span>Options</span><span>${escapeHtml(modeText)}</span></div>
-      <div class="receipt-row"><span>Subtotal</span><span>${escapeHtml(fmtMoney(receipt.subtotalCents))}</span></div>
-      <div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} (${escapeHtml(taxRatePct)}%${receipt.taxInclusive ? ' incl.' : ''})</span><span>${escapeHtml(fmtMoney(receipt.taxCents))}</span></div>
-      <div class="receipt-row receipt-total"><strong>Total</strong><strong>${escapeHtml(fmtMoney(receipt.totalCents))}</strong></div>
-      ${bnLine}
-    </div>
-    <p class="trust-note">Privacy notice: This receipt stores no filename, email, IP address, or print code. Your uploaded file was deleted after printing.</p>
-    ${supportLine}
-    <div class="row-justify-center no-print">
-      <button type="button" class="btn btn-primary" onclick="window.print()">Print / Save PDF</button>
-      <a href="/" class="btn btn-soft">Back to Upload</a>
-    </div>
-  </main>
-</body>
-</html>`;
+	const html = renderReceiptHtml(receipt);
 	res.setHeader('Cache-Control', 'no-store');
 	return res.type('html').send(html);
 });
