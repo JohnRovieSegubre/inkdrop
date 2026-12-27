@@ -16,6 +16,35 @@ if (typeof sharp.concurrency === 'function') {
 	sharp.concurrency(1);
 }
 
+const MAX_PREVIEW_CONCURRENCY = Math.max(1, parseInt(process.env.MAX_PREVIEW_CONCURRENCY || '2', 10) || 2);
+const MAX_PREVIEW_QUEUE = Math.max(1, parseInt(process.env.MAX_PREVIEW_QUEUE || '8', 10) || 8);
+let activeRasterizers = 0;
+const rasterizerQueue = [];
+
+function acquireRasterizerSlot() {
+	if (activeRasterizers < MAX_PREVIEW_CONCURRENCY) {
+		activeRasterizers += 1;
+		return Promise.resolve();
+	}
+	if (rasterizerQueue.length >= MAX_PREVIEW_QUEUE) {
+		const err = new Error('Preview renderer is busy. Please try again in a moment.');
+		err.code = 'PREVIEW_BUSY';
+		return Promise.reject(err);
+	}
+	return new Promise((resolve) => {
+		rasterizerQueue.push(resolve);
+	});
+}
+
+function releaseRasterizerSlot() {
+	if (rasterizerQueue.length > 0) {
+		const next = rasterizerQueue.shift();
+		next();
+		return;
+	}
+	activeRasterizers = Math.max(0, activeRasterizers - 1);
+}
+
 const VALID_ROTATIONS = new Set([0, 90, 180, 270]);
 const VALID_FIT_MODES = new Set(['fit', 'fill']);
 const VALID_ORIENTATIONS = new Set(['auto', 'portrait', 'landscape']);
@@ -143,7 +172,10 @@ async function renderPdfPagePreview({
 
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-prev-'));
 	const outPrefix = path.join(tmpDir, 'page');
+	let slotAcquired = false;
 	try {
+		await acquireRasterizerSlot();
+		slotAcquired = true;
 		await execFileAsync('pdftoppm', [
 			'-png',
 			'-r', '72',
@@ -167,9 +199,11 @@ async function renderPdfPagePreview({
 			})
 			.png({ compressionLevel: 6 })
 			.toBuffer();
-	} catch (_) {
+	} catch (err) {
+		if (err && err.code === 'PREVIEW_BUSY') throw err;
 		return await renderFallbackPagePng({ pageNumber, totalPages, widthPx: outW, heightPx: outH });
 	} finally {
+		if (slotAcquired) releaseRasterizerSlot();
 		try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 	}
 }
@@ -178,8 +212,10 @@ async function renderPdfPagePreview({
  * Apply Tier 1 print-edit controls (pageRange subset + 90° rotation) to a PDF buffer
  * right before spooling to the printer. Leaves the original buffer untouched when no edits apply.
  */
-async function applyTier1EditsToPdf(pdfBuffer, { pageRange = 'all', rotationDeg = 0 } = {}) {
+async function applyTier1EditsToPdf(pdfBuffer, { pageRange = 'all', rotationDeg = 0, fitMode = 'fit', orientation = 'auto', paperSize = 'letter' } = {}) {
 	const rot = normalizeRotation(rotationDeg);
+	const fit = normalizeFitMode(fitMode);
+	const orient = normalizeOrientation(orientation);
 	const srcDoc = await PDFDocument.load(pdfBuffer);
 	const totalPages = srcDoc.getPageCount();
 	const parsed = parsePageRange(pageRange, totalPages);
@@ -187,20 +223,56 @@ async function applyTier1EditsToPdf(pdfBuffer, { pageRange = 'all', rotationDeg 
 		throw new Error(parsed.error);
 	}
 	const isFullRange = parsed.pageCount === totalPages;
-	if (isFullRange && rot === 0) {
+	if (isFullRange && rot === 0 && fit === 'fit' && orient === 'auto') {
 		return { buffer: pdfBuffer, selectedPages: parsed.pages, pageCount: totalPages };
 	}
 
+	const baseW = 612;
+	const baseH = String(paperSize || 'letter').toLowerCase() === 'legal' ? 1008 : 792;
 	const outDoc = await PDFDocument.create();
 	const indices = parsed.pages.map((p) => p - 1);
-	const copiedPages = await outDoc.copyPages(srcDoc, indices);
-	for (const page of copiedPages) {
-		if (rot !== 0) {
-			const currentAngle = page.getRotation().angle || 0;
-			page.setRotation(degrees((currentAngle + rot) % 360));
+
+	for (const idx of indices) {
+		const srcPage = srcDoc.getPage(idx);
+		const { width: srcW, height: srcH } = srcPage.getSize();
+		const baseAngle = srcPage.getRotation().angle || 0;
+		const totalAngle = (baseAngle + rot) % 360;
+		const swapAxes = totalAngle === 90 || totalAngle === 270;
+		const effW = swapAxes ? srcH : srcW;
+		const effH = swapAxes ? srcW : srcH;
+
+		let orientExtra = 0;
+		if (orient === 'portrait' && effW > effH) orientExtra = 90;
+		else if (orient === 'landscape' && effH > effW) orientExtra = 90;
+
+		if (fit === 'fill') {
+			const targetLandscape = orient === 'landscape' || (orient === 'auto' && effW > effH);
+			const targetW = targetLandscape ? baseH : baseW;
+			const targetH = targetLandscape ? baseW : baseH;
+			const [embedded] = await outDoc.embedPdf(srcDoc, [idx]);
+			const page = outDoc.addPage([targetW, targetH]);
+			const scale = Math.max(targetW / srcW, targetH / srcH);
+			const drawW = srcW * scale;
+			const drawH = srcH * scale;
+			page.drawPage(embedded, {
+				x: (targetW - drawW) / 2,
+				y: (targetH - drawH) / 2,
+				width: drawW,
+				height: drawH,
+			});
+			if (rot !== 0 || orientExtra !== 0) {
+				page.setRotation(degrees((rot + orientExtra) % 360));
+			}
+		} else {
+			const [copied] = await outDoc.copyPages(srcDoc, [idx]);
+			const finalAngle = (baseAngle + rot + orientExtra) % 360;
+			if (finalAngle !== baseAngle) {
+				copied.setRotation(degrees(finalAngle));
+			}
+			outDoc.addPage(copied);
 		}
-		outDoc.addPage(page);
 	}
+
 	const outBytes = await outDoc.save();
 	return {
 		buffer: Buffer.from(outBytes),
