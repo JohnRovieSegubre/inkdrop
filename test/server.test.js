@@ -1092,6 +1092,48 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		assert.match(indexHtml, /image\/heic/);
 		assert.match(indexHtml, /placard\.html/);
 	});
+
+	it('carries over phone-side preferredOptions from /upload to /get-job-details and includes PR #7 UX bug fixes in kiosk.html & index.html', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'carryover.pdf');
+		form.append('preferredCopies', '4');
+		form.append('preferredColor', 'color');
+		form.append('preferredPaper', 'legal');
+		form.append('preferredDuplex', 'true');
+
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(upRes.status, 200);
+		const { printCode } = await upRes.json();
+
+		const detRes = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode }),
+		});
+		assert.equal(detRes.status, 200);
+		const det = await detRes.json();
+		assert.deepEqual(det.preferredOptions, {
+			copies: 4,
+			isColor: true,
+			paperSize: 'legal',
+			isDuplex: true,
+		});
+
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		for (const token of ['firstPageBw', 'firstPageColor', 'taxRateBps', 'receipt-qr-card', 'receipt-qr-container', 'receipt-link', 'pause-reset-button', 'paymentVoided', 'preferredOptions']) {
+			assert.match(kioskHtml, new RegExp(token), `kiosk.html should include ${token}`);
+		}
+
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		for (const token of ['office-guide-box', 'office-retry-btn', 'OFFICE_EXT_RE', 'preferredCopies']) {
+			assert.match(indexHtml, new RegExp(token), `index.html should include ${token}`);
+		}
+	});
 });
 
 describe('Sprint 2 Part 2: SQLite WAL, Telemetry Heartbeat & Phone-Only Express Checkout + Vouchers', () => {

@@ -980,11 +980,32 @@ app.post('/upload', (req, res, next) => {
 		writtenFilePath = path.join(uploadsDir, uniqueFilename);
 		fs.writeFileSync(writtenFilePath, pdfBuffer);
 
+		const rawPrefCopies = parseInt(req.body?.preferredCopies, 10);
+		const prefCopies = Number.isInteger(rawPrefCopies) && rawPrefCopies >= 1 && rawPrefCopies <= 99 ? rawPrefCopies : null;
+		const prefColor = req.body?.preferredColor === 'color' || req.body?.preferredColor === 'true'
+			? true
+			: (req.body?.preferredColor === 'bw' || req.body?.preferredColor === 'false' ? false : null);
+		const prefPaper = String(req.body?.preferredPaper || '').toLowerCase() === 'legal'
+			? 'legal'
+			: (String(req.body?.preferredPaper || '').toLowerCase() === 'letter' ? 'letter' : null);
+		const prefDuplex = req.body?.preferredDuplex === 'true' || req.body?.preferredDuplex === true
+			? (numPages > 1)
+			: (req.body?.preferredDuplex === 'false' || req.body?.preferredDuplex === false ? false : null);
+		const preferredOptions = (prefCopies !== null || prefColor !== null || prefPaper !== null || prefDuplex !== null)
+			? {
+				copies: prefCopies ?? 1,
+				isColor: prefColor ?? false,
+				paperSize: prefPaper ?? 'letter',
+				isDuplex: prefDuplex ?? false,
+			}
+			: null;
+
 		codes[printCode] = {
 			filename: uniqueFilename,
 			originalName,
 			numPages,
 			isImage,
+			...(preferredOptions ? { preferredOptions } : {}),
 			createdAt: Date.now(),
 		};
 		writeCodes(codes);
@@ -1056,6 +1077,7 @@ app.post('/get-job-details', async (req, res) => {
 		isImage: Boolean(job.isImage),
 		alreadyPaid,
 		paymentReference: alreadyPaid ? paymentReference : null,
+		preferredOptions: job.preferredOptions || null,
 		expiresAt,
 	});
 });
@@ -1449,9 +1471,11 @@ app.post('/print', async (req, res) => {
 		});
 	} catch (err) {
 		// Release authorization if printing failed before capture so customer is never charged
+		let paymentVoided = false;
 		if (needsCapture && job.paymentIntentId) {
 			try {
 				await stripe.paymentIntents.cancel(job.paymentIntentId);
+				paymentVoided = true;
 				const failCodes = readCodes();
 				if (failCodes[rawCode]) {
 					failCodes[rawCode].paymentAuthorized = false;
@@ -1469,9 +1493,10 @@ app.post('/print', async (req, res) => {
 		});
 		console.error('Printing error:', err);
 		res.status(500).json({
-			error: needsCapture
-				? 'Failed to send to printer. Your payment hold has been released.'
+			error: paymentVoided
+				? 'Failed to send to printer. Your payment hold has been released — please try again when the printer is ready.'
 				: 'Failed to send to printer.',
+			paymentVoided,
 			paymentReference: verifiedPaymentRef,
 			supportContact: SUPPORT_CONTACT,
 		});
