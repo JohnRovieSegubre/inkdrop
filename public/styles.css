@@ -937,6 +937,12 @@ button, input, select, textarea {
   width: 1.15rem;
   height: 1.15rem;
   accent-color: var(--brand-orange);
+}
+
+.receipt-discount {
+  color: var(--green-700);
+  font-weight: 600;
+}
 
 /* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
 .office-guide {

@@ -27,7 +27,7 @@ const { createStore } = require('./db');
 const { parsePromoVouchers, formatPaymentReference, calculateAmountCents: computeAmountCents } = require('./lib/billing');
 const { sanitizeOriginalName, hasPdfMagicBytes, hasHeifMagicBytes, isHeifMimeOrExt, OFFICE_DOC_EXTS, isImageFile } = require('./lib/edgeStorage');
 const { renderReceiptHtml } = require('./lib/receiptTemplate');
-const { securityHeadersMiddleware } = require('./middleware/auth');
+const { securityHeadersMiddleware, requireAdminOrLocalhost } = require('./middleware/auth');
 const { createRateLimiter } = require('./middleware/rateLimit');
 const {
 	generatePreviewToken,
@@ -112,6 +112,9 @@ function getConfiguredVouchers() {
 const MIN_CHARGE_CENTS = Math.max(50, parsePositiveInt(process.env.MIN_CHARGE_CENTS, 109));
 const CURRENCY = String(process.env.CURRENCY || 'cad').trim().toLowerCase() || 'cad';
 const SUPPORT_CONTACT = String(process.env.SUPPORT_CONTACT || '').trim() || null;
+if (!MOCK_PAYMENTS && !SUPPORT_CONTACT) {
+	console.warn('Warning: SUPPORT_CONTACT is not set in .env while MOCK_PAYMENTS=false — customer receipts and payment errors will omit a venue support contact.');
+}
 const TAX_RATE_BPS = parsePositiveInt(process.env.TAX_RATE_BPS, 500);
 const TAX_LABEL = String(process.env.TAX_LABEL || 'GST').trim() || 'GST';
 const TAX_INCLUSIVE = process.env.TAX_INCLUSIVE === 'true';
@@ -256,6 +259,10 @@ function recordReceipt(entry) {
 		isColor: Boolean(entry.isColor),
 		paperSize: String(entry.paperSize || 'letter').toLowerCase(),
 		isDuplex: Boolean(entry.isDuplex),
+		rawSubtotalCents: Number(entry.rawSubtotalCents ?? entry.subtotalCents) || 0,
+		discountCents: Number(entry.discountCents) || 0,
+		remainderWaivedCents: Number(entry.remainderWaivedCents) || 0,
+		voucherCode: entry.voucherCode ? String(entry.voucherCode).toUpperCase() : null,
 		subtotalCents: Number(entry.subtotalCents) || 0,
 		taxCents: Number(entry.taxCents) || 0,
 		totalCents: Number(entry.totalCents) || 0,
@@ -422,6 +429,28 @@ function cleanupExpiredJobs() {
 	} catch (e) {
 		console.warn('Orphan sweep warning:', e.message);
 	}
+
+	// Staging orphan sweep: remove crash-orphaned multer staging files older than 15 minutes
+	const uploadStagingDir = path.join(uploadsDir, '.tmp');
+	const STAGING_ORPHAN_MAX_MS = 15 * 60 * 1000;
+	try {
+		if (fs.existsSync(uploadStagingDir)) {
+			for (const entry of fs.readdirSync(uploadStagingDir)) {
+				const fp = path.join(uploadStagingDir, entry);
+				const stat = fs.statSync(fp);
+				if (!stat.isFile()) continue;
+				if (now - stat.mtimeMs > STAGING_ORPHAN_MAX_MS) {
+					fs.unlinkSync(fp);
+					recordDeletionAudit('staging_orphan_sweep', {
+						bytes: stat.size,
+						ageMinutes: Math.max(0, Math.round((now - stat.mtimeMs) / 60000)),
+					});
+				}
+			}
+		}
+	} catch (e) {
+		console.warn('Staging orphan sweep warning:', e.message);
+	}
 }
 
 
@@ -521,13 +550,15 @@ app.get('/health', (req, res) => {
 });
 
 // GET /metrics/pilot -> aggregated zero-PII pilot metrics, CRA CA$30K tracker & deletion audit counts
-app.get('/metrics/pilot', (req, res) => {
+app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
 	const events = readJsonLines(PILOT_METRICS_FILE);
 	const audits = readJsonLines(DELETION_AUDIT_FILE);
 	const cutoffMs = Date.now() - ROLLING_4Q_MS;
+	let uploadedJobs = 0;
 	let completedJobs = 0;
 	let failedJobs = 0;
 	let preauthVoidedCount = 0;
+	let mockJobsExcluded = 0;
 	let totalPagesPrinted = 0;
 	let grossSubtotalCents = 0;
 	let totalTaxCents = 0;
@@ -542,6 +573,10 @@ app.get('/metrics/pilot', (req, res) => {
 		const evTs = ev && ev.ts ? Date.parse(ev.ts) : NaN;
 		const inRolling4Q = Number.isFinite(evTs) ? evTs >= cutoffMs : true;
 		if (ev.outcome === 'completed') {
+			if (ev.mock === true) {
+				mockJobsExcluded += 1;
+				continue;
+			}
 			completedJobs += 1;
 			const sheets = (Number(ev.numPages) || 0) * (Number(ev.copies) || 1);
 			const sub = Number(ev.subtotalCents) || 0;
@@ -564,10 +599,15 @@ app.get('/metrics/pilot', (req, res) => {
 			failedJobs += 1;
 		} else if (ev.outcome === 'preauth_voided') {
 			preauthVoidedCount += 1;
+		} else if (ev.outcome === 'uploaded') {
+			if (ev.mock !== true) uploadedJobs += 1;
 		}
 	}
 
 	const totalJobs = completedJobs + failedJobs;
+	const uploadToPaidConversionRate = uploadedJobs > 0
+		? Number(Math.min(1, completedJobs / uploadedJobs).toFixed(4))
+		: 0;
 	const craThresholdPct = Number(((rolling4QGrossRevenueCents / CRA_THRESHOLD_CENTS) * 100).toFixed(2));
 	const craThresholdWarning = rolling4QGrossRevenueCents >= Math.round(CRA_THRESHOLD_CENTS * 0.8);
 	const craThresholdAlert = rolling4QGrossRevenueCents >= CRA_THRESHOLD_CENTS;
@@ -580,9 +620,12 @@ app.get('/metrics/pilot', (req, res) => {
 
 	res.json({
 		totalJobs,
+		uploadedJobs,
+		uploadToPaidConversionRate,
 		completedJobs,
 		failedJobs,
 		preauthVoidedCount,
+		mockJobsExcluded,
 		failureRate: totalJobs > 0 ? Number((failedJobs / totalJobs).toFixed(4)) : 0,
 		totalPagesPrinted,
 		grossSubtotalCents,
@@ -640,7 +683,7 @@ app.get('/receipt/:ref', (req, res) => {
 });
 
 // GET /telemetry -> live zero-PII printer supply, disk & uptime snapshot
-app.get('/telemetry', async (req, res) => {
+app.get('/telemetry', requireAdminOrLocalhost, async (req, res) => {
 	const snapshot = await collectTelemetry({
 		checkPrinterReadyFn: () => checkPrinterReady(),
 		uploadsDir,
@@ -827,6 +870,12 @@ app.post('/upload', (req, res, next) => {
 			createdAt: Date.now(),
 		};
 		writeCodes(codes);
+		recordPilotMetric({
+			outcome: 'uploaded',
+			numPages,
+			isImage,
+			mock: MOCK_PAYMENTS,
+		});
 
 		res.json({ printCode, numPages, originalName, isImage, previewToken });
 	} catch (err) {
@@ -1037,9 +1086,9 @@ app.post('/create-payment-intent', async (req, res) => {
 		isDuplex: requestedDuplex && parsedRange.pageCount > 1,
 		voucher: appliedVoucher,
 	});
-	const { subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
+	const { rawSubtotalCents, remainderWaivedCents, freeVoucher, subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
 
-	// 100% single-use voucher -> bypass Stripe completely and authorize free print
+	// 100% or remainder-waived single-use voucher -> bypass Stripe completely and authorize free print
 	if (appliedVoucher && totalCents === 0) {
 		const voucherPiId = `pi_voucher_${Date.now()}_${rawCode}`;
 		const voucherRef = formatPaymentReference(voucherPiId);
@@ -1048,6 +1097,7 @@ app.post('/create-payment-intent', async (req, res) => {
 		}
 		job.paymentIntentId = voucherPiId;
 		job.paymentReference = voucherRef;
+		job.voucherReservationRef = voucherRef;
 		job.paid = true;
 		job.paidAt = Date.now();
 		job.voucherCode = appliedVoucher.code;
@@ -1057,14 +1107,16 @@ app.post('/create-payment-intent', async (req, res) => {
 			paperSize,
 			isDuplex: String(effectiveDuplex),
 		};
-		job.amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		job.amountBreakdown = { rawSubtotalCents, discountCents, remainderWaivedCents, subtotalCents, taxCents, totalCents };
 		writeCodes(codes);
 		return res.json({
 			paymentIntentId: job.paymentIntentId,
 			clientSecret: null,
-			freeVoucher: true,
+			freeVoucher: freeVoucher || true,
 			voucherCode: appliedVoucher.code,
+			rawSubtotalCents,
 			discountCents,
+			remainderWaivedCents,
 			subtotalCents,
 			taxCents,
 			totalCents,
@@ -1084,14 +1136,16 @@ app.post('/create-payment-intent', async (req, res) => {
 			paperSize,
 			isDuplex: String(effectiveDuplex),
 		};
-		job.amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		job.amountBreakdown = { rawSubtotalCents, discountCents, remainderWaivedCents, subtotalCents, taxCents, totalCents };
 		if (appliedVoucher) job.voucherCode = appliedVoucher.code;
 		writeCodes(codes);
 		return res.json({
 			paymentIntentId: job.paymentIntentId,
 			clientSecret: 'mock_client_secret',
 			voucherCode: appliedVoucher ? appliedVoucher.code : null,
+			rawSubtotalCents,
 			discountCents,
+			remainderWaivedCents,
 			subtotalCents,
 			taxCents,
 			totalCents,
@@ -1153,10 +1207,22 @@ app.post('/create-payment-intent', async (req, res) => {
 			}
 			if (existingPi.status !== 'canceled') {
 				await stripe.paymentIntents.cancel(job.paymentIntentId);
+				if (job.voucherCode && job.voucherReservationRef) {
+					store.releaseVoucherReservation(job.voucherCode, job.voucherReservationRef);
+					job.voucherReservationRef = null;
+				}
 				piAttempt += 1;
 			}
 		} catch (cancelErr) {
 			console.warn('Could not verify/cancel previous PaymentIntent:', cancelErr.message);
+		}
+	}
+
+	let voucherReservationRef = null;
+	if (appliedVoucher) {
+		voucherReservationRef = `rsv_${Date.now()}_${rawCode}`;
+		if (!store.redeemVoucher(appliedVoucher.code, { discountCents, paymentReference: voucherReservationRef })) {
+			return res.status(409).json({ error: 'This single-use promo code has already been redeemed.' });
 		}
 	}
 
@@ -1178,25 +1244,37 @@ app.post('/create-payment-intent', async (req, res) => {
 				totalCents: String(totalCents),
 				taxLabel: TAX_LABEL,
 				taxRateBps: String(TAX_RATE_BPS),
+				voucherCode: appliedVoucher ? appliedVoucher.code : '',
+				discountCents: String(discountCents),
 			},
 		}, { idempotencyKey });
 
 		// Re-read after await so concurrent uploads/updates are never overwritten
 		const latestCodes = readCodes();
 		if (!latestCodes[rawCode]) {
+			if (appliedVoucher && voucherReservationRef) {
+				store.releaseVoucherReservation(appliedVoucher.code, voucherReservationRef);
+			}
 			try { await stripe.paymentIntents.cancel(paymentIntent.id); } catch (_) {}
 			return res.status(404).json({ error: 'Print job expired or was removed.' });
 		}
 		latestCodes[rawCode].paymentIntentId = paymentIntent.id;
 		latestCodes[rawCode].piAttempt = piAttempt;
-		latestCodes[rawCode].amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
+		latestCodes[rawCode].amountBreakdown = { rawSubtotalCents, discountCents, remainderWaivedCents, subtotalCents, taxCents, totalCents };
 		latestCodes[rawCode].tier1Edits = tier1Edits;
-		if (appliedVoucher) latestCodes[rawCode].voucherCode = appliedVoucher.code;
+		if (appliedVoucher) {
+			latestCodes[rawCode].voucherCode = appliedVoucher.code;
+			latestCodes[rawCode].voucherReservationRef = voucherReservationRef;
+		}
 		writeCodes(latestCodes);
 
 		res.json({
 			paymentIntentId: paymentIntent.id,
 			clientSecret: paymentIntent.client_secret,
+			voucherCode: appliedVoucher ? appliedVoucher.code : null,
+			rawSubtotalCents,
+			discountCents,
+			remainderWaivedCents,
 			subtotalCents,
 			taxCents,
 			totalCents,
@@ -1207,6 +1285,9 @@ app.post('/create-payment-intent', async (req, res) => {
 			mock: false,
 		});
 	} catch (err) {
+		if (appliedVoucher && voucherReservationRef) {
+			store.releaseVoucherReservation(appliedVoucher.code, voucherReservationRef);
+		}
 		console.error('Error creating PaymentIntent:', err);
 		const detail = err?.type === 'StripeAuthenticationError'
 			? 'Invalid Stripe API key in .env. Check STRIPE_SECRET_KEY or set MOCK_PAYMENTS=true for local testing.'
@@ -1241,6 +1322,7 @@ app.post('/print', async (req, res) => {
 
 	let paymentIntent = null;
 	let needsCapture = false;
+	let printDispatched = false;
 	try {
 		let metadata = {};
 		if (isMockPi) {
@@ -1310,6 +1392,12 @@ app.post('/print', async (req, res) => {
 			jobName: job.originalName || job.filename,
 			printOptions,
 		});
+		if (printResult && printResult.substituted) {
+			const subErr = new Error('Printer substituted requested print attributes; voiding hold for safety.');
+			subErr.code = 'IPP_SUBSTITUTED_ATTRS';
+			throw subErr;
+		}
+		printDispatched = true;
 
 		// Capture authorized manual-capture PaymentIntent only after print submission succeeds
 		if (needsCapture) {
@@ -1317,7 +1405,7 @@ app.post('/print', async (req, res) => {
 		}
 
 		const amountBreakdown = job.amountBreakdown || null;
-		if (job.voucherCode && !isVoucherPi) {
+		if (job.voucherCode && !isVoucherPi && !job.voucherReservationRef) {
 			store.redeemVoucher(job.voucherCode, {
 				discountCents: amountBreakdown ? amountBreakdown.discountCents || 0 : 0,
 				paymentReference: verifiedPaymentRef,
@@ -1331,6 +1419,10 @@ app.post('/print', async (req, res) => {
 			isColor: printOptions.color === 'color',
 			paperSize: printOptions.paperSize.toLowerCase(),
 			isDuplex: printOptions.duplex !== 'None',
+			rawSubtotalCents: amountBreakdown ? (amountBreakdown.rawSubtotalCents ?? amountBreakdown.subtotalCents) : 0,
+			discountCents: amountBreakdown ? (amountBreakdown.discountCents || 0) : 0,
+			remainderWaivedCents: amountBreakdown ? (amountBreakdown.remainderWaivedCents || 0) : 0,
+			voucherCode: job.voucherCode || null,
 			subtotalCents: amountBreakdown ? amountBreakdown.subtotalCents : 0,
 			taxCents: amountBreakdown ? amountBreakdown.taxCents : 0,
 			totalCents: amountBreakdown ? amountBreakdown.totalCents : 0,
@@ -1345,6 +1437,8 @@ app.post('/print', async (req, res) => {
 		recordReceipt(receiptPayload);
 		recordPilotMetric({
 			outcome: 'completed',
+			mock: Boolean(MOCK_PAYMENTS || String(job.paymentIntentId).startsWith('pi_mock_')),
+			isVoucher: Boolean(isVoucherPi || job.voucherCode),
 			numPages: receiptPayload.numPages,
 			copies: receiptPayload.copies,
 			isColor: receiptPayload.isColor,
@@ -1376,15 +1470,19 @@ app.post('/print', async (req, res) => {
 			supportContact: SUPPORT_CONTACT,
 		});
 	} catch (err) {
-		// Release authorization if printing failed before capture so customer is never charged
+		// Release authorization if printing failed before dispatch/capture so customer is never charged
 		let paymentVoided = false;
-		if (needsCapture && job.paymentIntentId) {
+		if (!printDispatched && needsCapture && job.paymentIntentId) {
 			try {
 				await stripe.paymentIntents.cancel(job.paymentIntentId);
+				if (job.voucherCode && job.voucherReservationRef) {
+					store.releaseVoucherReservation(job.voucherCode, job.voucherReservationRef);
+				}
 				paymentVoided = true;
 				const failCodes = readCodes();
 				if (failCodes[rawCode]) {
 					failCodes[rawCode].paymentAuthorized = false;
+					failCodes[rawCode].voucherReservationRef = null;
 					failCodes[rawCode].piAttempt = (Number.isInteger(failCodes[rawCode].piAttempt) ? failCodes[rawCode].piAttempt : 0) + 1;
 					writeCodes(failCodes);
 				}
@@ -1440,6 +1538,10 @@ async function sweepStuckPreAuths({ nowMs = Date.now(), stripeClient = stripe, s
 			const pi = await stripeClient.paymentIntents.retrieve(job.paymentIntentId);
 			if (pi && pi.status === 'requires_capture') {
 				await stripeClient.paymentIntents.cancel(job.paymentIntentId);
+				if (job.voucherCode && job.voucherReservationRef) {
+					store.releaseVoucherReservation(job.voucherCode, job.voucherReservationRef);
+					job.voucherReservationRef = null;
+				}
 				job.paymentAuthorized = false;
 				job.preauthVoidedAt = nowMs;
 				job.lastPaymentEvent = 'preauth_auto_voided';
