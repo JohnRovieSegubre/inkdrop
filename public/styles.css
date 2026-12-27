@@ -944,6 +944,252 @@ button, input, select, textarea {
   font-weight: 600;
 }
 
+/* --- Admin Ops Dashboard (/admin) --- */
+body.admin-body {
+  align-items: flex-start;
+  justify-content: center;
+  padding: 1.25rem;
+}
+
+.admin-shell {
+  width: 100%;
+  max-width: 72rem;
+}
+
+.admin-header {
+  border-top: 4px solid var(--brand-orange);
+}
+
+.admin-header-row {
+  flex-wrap: wrap;
+}
+
+.admin-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  flex-wrap: wrap;
+}
+
+.admin-section-head {
+  flex-wrap: wrap;
+}
+
+.btn-compact {
+  min-height: 38px;
+  padding: 0.4rem 0.85rem;
+  font-size: 0.84rem;
+}
+
+.btn-danger-outline {
+  background-color: var(--red-50);
+  color: var(--red-700);
+  border: 1px solid #fecaca;
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background-color: #fee2e2;
+}
+
+.admin-auth-card {
+  max-width: 30rem;
+  margin: 0 auto;
+  border-top: 4px solid var(--brand-dark);
+}
+
+.admin-auth-form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+}
+
+.admin-auth-form .preview-input {
+  flex: 1;
+}
+
+.admin-notice {
+  margin-top: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+  border: 1px solid var(--gray-200);
+  background-color: var(--gray-50);
+  color: var(--gray-800);
+}
+
+.admin-notice-success {
+  background-color: var(--green-50);
+  border-color: #bbf7d0;
+  color: var(--green-700);
+}
+
+.admin-notice-error {
+  background-color: var(--red-50);
+  border-color: #fecaca;
+  color: var(--red-700);
+}
+
+.admin-notice-info {
+  background-color: var(--amber-50);
+  border-color: var(--orange-100);
+  color: var(--amber-700);
+}
+
+.admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.admin-kpi-grid-sm {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.admin-stat-box {
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  border-radius: 0.5rem;
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.admin-stat-box strong {
+  font-size: 1.25rem;
+  color: var(--gray-800);
+}
+
+.admin-alert {
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+  border: 1px solid transparent;
+}
+
+.admin-alert-ok {
+  background-color: var(--green-50);
+  color: var(--green-700);
+  border-color: #bbf7d0;
+}
+
+.admin-alert-warning {
+  background-color: var(--amber-50);
+  color: var(--amber-700);
+  border-color: var(--orange-100);
+}
+
+.admin-alert-critical {
+  background-color: var(--red-50);
+  color: var(--red-700);
+  border-color: #fecaca;
+}
+
+.admin-markers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.65rem;
+}
+
+.admin-marker-item {
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.admin-cra-box {
+  background-color: var(--gray-50);
+  border: 1px solid var(--gray-200);
+  border-radius: 0.5rem;
+  padding: 0.9rem;
+}
+
+.admin-progress-track {
+  width: 100%;
+  height: 12px;
+  border-radius: 9999px;
+  background-color: var(--gray-200);
+  overflow: hidden;
+}
+
+.admin-progress-sm {
+  height: 8px;
+}
+
+.admin-progress-fill {
+  height: 100%;
+  background-color: var(--brand-orange);
+  transition: width 0.2s ease;
+}
+
+.admin-progress-fill.is-ok {
+  background-color: var(--green-500);
+}
+
+.admin-progress-fill.is-warning {
+  background-color: var(--amber-700);
+}
+
+.admin-progress-fill.is-critical {
+  background-color: var(--red-600);
+}
+
+.status-muted {
+  background-color: var(--gray-100);
+  color: var(--gray-600);
+  border-color: var(--gray-200);
+}
+
+.admin-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  min-width: 560px;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 0.55rem 0.65rem;
+  text-align: left;
+  border-bottom: 1px solid var(--gray-200);
+  vertical-align: middle;
+}
+
+.admin-table th {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--gray-500);
+  background-color: var(--gray-50);
+}
+
+@media (max-width: 720px) {
+  .admin-kpi-grid,
+  .admin-kpi-grid-sm {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .admin-kpi-grid,
+  .admin-kpi-grid-sm {
+    grid-template-columns: 1fr;
+  }
+  .admin-auth-form {
+    flex-direction: column;
+  }
+}
+
 /* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
 .office-guide {
   text-align: left;
