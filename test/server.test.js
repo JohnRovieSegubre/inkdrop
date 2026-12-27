@@ -14,6 +14,7 @@ process.env.INKDROP_UPLOADS_DIR = path.join(tmpRoot, 'secure_prints');
 process.env.INKDROP_CODES_FILE = path.join(tmpRoot, 'print_codes.json');
 process.env.INKDROP_AUDIT_LOG = path.join(tmpRoot, 'deletion_audit.jsonl');
 process.env.INKDROP_METRICS_FILE = path.join(tmpRoot, 'pilot_metrics.jsonl');
+process.env.INKDROP_RECEIPTS_FILE = path.join(tmpRoot, 'receipts.jsonl');
 process.env.LOOKUP_RATE_LIMIT = '100';
 process.env.UPLOAD_RATE_LIMIT = '100';
 process.env.PAYMENT_RATE_LIMIT = '100';
@@ -24,7 +25,11 @@ const {
 	calculateAmountCents,
 	sanitizeOriginalName,
 	hasPdfMagicBytes,
+	hasHeifMagicBytes,
 	cleanupExpiredJobs,
+	sweepStuckPreAuths,
+	recordReceipt,
+	findReceiptByRef,
 	convertImageToPdf,
 	fitImageToPaper,
 	refitPdfForPaper,
@@ -919,5 +924,209 @@ describe('PR #6: Trust copy, semantic tokens, orphan sweep, zero-PII audit & pil
 		assert.match(stylesCss, /--color-surface:/);
 		assert.match(stylesCss, /--color-danger:/);
 		assert.match(stylesCss, /\.trust-note\s*\{/);
+	});
+});
+
+
+describe('Sprint 2 Pilot-Must bundle', () => {
+	it('validates HEIC/HEIF magic bytes, rejects spoofed HEIC, and returns Office fallback guidance', async () => {
+		assert.equal(hasHeifMagicBytes(Buffer.from('not a heic file')), false);
+		const validHeicHeader = Buffer.concat([
+			Buffer.from([0x00, 0x00, 0x00, 0x18]),
+			Buffer.from('ftypheic', 'ascii'),
+			Buffer.alloc(16),
+		]);
+		assert.equal(hasHeifMagicBytes(validHeicHeader), true);
+
+		const spoofForm = new FormData();
+		spoofForm.append('file', new Blob([Buffer.from('fake-bytes')], { type: 'image/heic' }), 'fake.heic');
+		const spoofRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: spoofForm });
+		assert.equal(spoofRes.status, 400);
+		const spoofBody = await spoofRes.json();
+		assert.match(spoofBody.error, /HEIC\/HEIF/i);
+
+		const docxForm = new FormData();
+		docxForm.append(
+			'file',
+			new Blob([Buffer.from('PK\x03\x04dummy')], {
+				type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+			}),
+			'resume.docx'
+		);
+		const docxRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: docxForm });
+		assert.equal(docxRes.status, 400);
+		const docxBody = await docxRes.json();
+		assert.match(docxBody.error, /PDF/i);
+
+		// Valid HEIC header either converts (if libheif+HEVC installed) or fails gracefully with 415 (never 500)
+		const realHdrForm = new FormData();
+		realHdrForm.append('file', new Blob([validHeicHeader], { type: 'image/heic' }), 'iphone-photo.heic');
+		const heicRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: realHdrForm });
+		assert.ok([200, 415].includes(heicRes.status), `expected 200 or 415, got ${heicRes.status}`);
+		if (heicRes.status === 415) {
+			const heicBody = await heicRes.json();
+			assert.match(heicBody.error, /JPG or PDF/i);
+		}
+	});
+
+	it('records zero-PII itemized GST/HST receipts and serves printable HTML + JSON at /receipt/:ref', async () => {
+		const ref = 'TST234';
+		recordReceipt({
+			ref,
+			numPages: 2,
+			copies: 1,
+			isColor: false,
+			paperSize: 'letter',
+			isDuplex: false,
+			subtotalCents: 134,
+			taxCents: 7,
+			totalCents: 141,
+			taxLabel: 'GST',
+			taxRateBps: 500,
+			taxInclusive: false,
+			currency: 'cad',
+			businessTaxId: '123456789RT0001',
+			supportContact: 'help@inkdrop.example',
+			protocol: 'simulate',
+		});
+
+		const badRes = await fetch(`${baseUrl}/receipt/invalid!!`);
+		assert.equal(badRes.status, 400);
+
+		const missRes = await fetch(`${baseUrl}/receipt/ZZZZZ9`);
+		assert.equal(missRes.status, 404);
+
+		const jsonRes = await fetch(`${baseUrl}/receipt/${ref}?format=json`);
+		assert.equal(jsonRes.status, 200);
+		const jsonBody = await jsonRes.json();
+		assert.equal(jsonBody.ref, ref);
+		assert.equal(jsonBody.subtotalCents, 134);
+		assert.equal(jsonBody.taxCents, 7);
+		assert.equal(jsonBody.totalCents, 141);
+		assert.equal(jsonBody.businessTaxId, '123456789RT0001');
+		assert.equal('originalName' in jsonBody, false);
+		assert.equal('filename' in jsonBody, false);
+		assert.equal('email' in jsonBody, false);
+
+		const htmlRes = await fetch(`${baseUrl}/receipt/${ref}`);
+		assert.equal(htmlRes.status, 200);
+		const html = await htmlRes.text();
+		assert.match(html, /Itemized Print Receipt/);
+		assert.match(html, /TST234/);
+		assert.match(html, /123456789RT0001/);
+		assert.match(html, /help@inkdrop\.example/);
+	});
+
+	it('exposes CRA CA$30,000 rolling 4-quarter tracker and net-margin estimate on GET /metrics/pilot', async () => {
+		const res = await fetch(`${baseUrl}/metrics/pilot`);
+		assert.equal(res.status, 200);
+		const body = await res.json();
+		assert.equal(body.craTracker.thresholdCents, 3000000);
+		assert.equal(typeof body.craTracker.rolling4QGrossRevenueCents, 'number');
+		assert.equal(typeof body.craTracker.thresholdPct, 'number');
+		assert.equal(typeof body.craTracker.thresholdExceeded, 'boolean');
+		assert.match(body.craTracker.actionNote, /CA\$30,000|threshold/i);
+		assert.equal(typeof body.marginEstimate.estimatedStripeFeeCents, 'number');
+		assert.equal(typeof body.marginEstimate.estimatedConsumablesCents, 'number');
+		assert.equal(typeof body.marginEstimate.estimatedNetContributionCents, 'number');
+		assert.match(body.marginEstimate.reconciliationNote, /Stripe balance transactions/i);
+	});
+
+	it('voids stuck requires_capture PaymentIntents older than 24h via sweepStuckPreAuths', async () => {
+		const codes = fs.existsSync(process.env.INKDROP_CODES_FILE) ? JSON.parse(fs.readFileSync(process.env.INKDROP_CODES_FILE, 'utf8')) : {};
+		const oldTs = Date.now() - 25 * 60 * 60 * 1000;
+		codes['888777'] = {
+			filename: 'stuck-test.pdf',
+			originalName: 'stuck.pdf',
+			numPages: 1,
+			createdAt: oldTs,
+			paidAt: oldTs,
+			paymentAuthorized: true,
+			paid: false,
+			printed: false,
+			paymentIntentId: 'pi_live_stuck_test_1',
+		};
+		fs.writeFileSync(process.env.INKDROP_CODES_FILE, JSON.stringify(codes, null, 2), 'utf8');
+
+		const cancelledIds = [];
+		const fakeStripe = {
+			paymentIntents: {
+				retrieve: async (id) => ({ id, status: 'requires_capture' }),
+				cancel: async (id) => {
+					cancelledIds.push(id);
+					return { id, status: 'canceled' };
+				},
+			},
+		};
+
+		const sweepRes = await sweepStuckPreAuths({
+			nowMs: Date.now(),
+			stripeClient: fakeStripe,
+			staleMs: 24 * 60 * 60 * 1000,
+		});
+		assert.equal(sweepRes.voided, 1);
+		assert.deepEqual(cancelledIds, ['pi_live_stuck_test_1']);
+
+		const updated = JSON.parse(fs.readFileSync(process.env.INKDROP_CODES_FILE, 'utf8'));
+		assert.equal(updated['888777'].paymentAuthorized, false);
+		assert.equal(updated['888777'].lastPaymentEvent, 'preauth_auto_voided');
+		delete updated['888777'];
+		fs.writeFileSync(process.env.INKDROP_CODES_FILE, JSON.stringify(updated, null, 2), 'utf8');
+	});
+
+	it('ships printable zero-CDN placard.html and phone-side pricing preview + HEIC accept on index.html', () => {
+		const placardHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'placard.html'), 'utf8');
+		assert.match(placardHtml, /Print Placard/);
+		assert.doesNotMatch(placardHtml.replace('http://www.w3.org/2000/svg', ''), /https?:\/\//i);
+		const scriptMatch = placardHtml.match(/<script>([\s\S]*?)<\/script>/);
+		assert.ok(scriptMatch, 'placard.html should contain an inline script');
+		new Function(scriptMatch[1]);
+
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		assert.match(indexHtml, /pricing-preview/);
+		assert.match(indexHtml, /image\/heic/);
+		assert.match(indexHtml, /placard\.html/);
+	});
+
+	it('carries over phone-side preferredOptions from /upload to /get-job-details and includes PR #7 UX bug fixes in kiosk.html & index.html', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const form = new FormData();
+		form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'carryover.pdf');
+		form.append('preferredCopies', '4');
+		form.append('preferredColor', 'color');
+		form.append('preferredPaper', 'legal');
+		form.append('preferredDuplex', 'true');
+
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: form });
+		assert.equal(upRes.status, 200);
+		const { printCode } = await upRes.json();
+
+		const detRes = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode }),
+		});
+		assert.equal(detRes.status, 200);
+		const det = await detRes.json();
+		assert.deepEqual(det.preferredOptions, {
+			copies: 4,
+			isColor: true,
+			paperSize: 'legal',
+			isDuplex: true,
+		});
+
+		const kioskHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8');
+		for (const token of ['firstPageBw', 'firstPageColor', 'taxRateBps', 'receipt-qr-card', 'receipt-qr-container', 'receipt-link', 'pause-reset-button', 'paymentVoided', 'preferredOptions']) {
+			assert.match(kioskHtml, new RegExp(token), `kiosk.html should include ${token}`);
+		}
+
+		const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+		for (const token of ['office-guide-box', 'office-retry-btn', 'OFFICE_EXT_RE', 'preferredCopies']) {
+			assert.match(indexHtml, new RegExp(token), `index.html should include ${token}`);
+		}
 	});
 });

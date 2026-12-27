@@ -76,6 +76,12 @@ const JOB_TTL_MINUTES = Math.max(5, parseInt(process.env.JOB_TTL_MINUTES || '120
 const JOB_TTL_MS = JOB_TTL_MINUTES * 60 * 1000;
 const PAID_JOB_RETENTION_HOURS = Math.max(1, parsePositiveInt(process.env.PAID_JOB_RETENTION_HOURS, 24) || 24);
 const PAID_JOB_RETENTION_MS = Math.max(JOB_TTL_MS, PAID_JOB_RETENTION_HOURS * 60 * 60 * 1000);
+const PREAUTH_STALE_HOURS = Math.max(1, parsePositiveInt(process.env.PREAUTH_STALE_HOURS, 24) || 24);
+const PREAUTH_STALE_MS = PREAUTH_STALE_HOURS * 60 * 60 * 1000;
+const COGS_PER_PAGE_BW_CENTS = parsePositiveInt(process.env.COGS_PER_PAGE_BW_CENTS, 4);
+const COGS_PER_PAGE_COLOR_CENTS = parsePositiveInt(process.env.COGS_PER_PAGE_COLOR_CENTS, 14);
+const CRA_THRESHOLD_CENTS = 3000000; // CA$30,000 rolling 4-quarter small-supplier threshold
+const ROLLING_4Q_MS = 365 * 24 * 60 * 60 * 1000;
 const MIN_CHARGE_CENTS = Math.max(50, parsePositiveInt(process.env.MIN_CHARGE_CENTS, 109));
 const CURRENCY = String(process.env.CURRENCY || 'cad').trim().toLowerCase() || 'cad';
 const SUPPORT_CONTACT = String(process.env.SUPPORT_CONTACT || '').trim() || null;
@@ -181,6 +187,9 @@ const DELETION_AUDIT_FILE = process.env.INKDROP_AUDIT_LOG
 const PILOT_METRICS_FILE = process.env.INKDROP_METRICS_FILE
 	? path.resolve(process.env.INKDROP_METRICS_FILE)
 	: path.join(__dirname, 'pilot_metrics.jsonl');
+const RECEIPTS_FILE = process.env.INKDROP_RECEIPTS_FILE
+	? path.resolve(process.env.INKDROP_RECEIPTS_FILE)
+	: path.join(__dirname, 'receipts.jsonl');
 
 function appendJsonLine(filePath, record) {
 	try {
@@ -208,6 +217,51 @@ function recordPilotMetric(entry) {
 		ts: new Date().toISOString(),
 		...entry,
 	});
+}
+
+function recordReceipt(entry) {
+	// Strictly zero-PII itemized receipt (never stores filename, email, IP, or printCode)
+	if (!entry || !entry.ref) return;
+	appendJsonLine(RECEIPTS_FILE, {
+		ts: new Date().toISOString(),
+		ref: String(entry.ref).toUpperCase(),
+		numPages: Number(entry.numPages) || 1,
+		copies: Number(entry.copies) || 1,
+		isColor: Boolean(entry.isColor),
+		paperSize: String(entry.paperSize || 'letter').toLowerCase(),
+		isDuplex: Boolean(entry.isDuplex),
+		subtotalCents: Number(entry.subtotalCents) || 0,
+		taxCents: Number(entry.taxCents) || 0,
+		totalCents: Number(entry.totalCents) || 0,
+		taxLabel: String(entry.taxLabel || TAX_LABEL),
+		taxRateBps: Number.isFinite(entry.taxRateBps) ? entry.taxRateBps : TAX_RATE_BPS,
+		taxInclusive: Boolean(entry.taxInclusive),
+		currency: String(entry.currency || CURRENCY).toLowerCase(),
+		businessTaxId: entry.businessTaxId || null,
+		supportContact: entry.supportContact || null,
+		protocol: entry.protocol || 'simulate',
+	});
+}
+
+function findReceiptByRef(ref) {
+	const normalized = String(ref || '').trim().toUpperCase();
+	if (!/^[A-Z0-9]{6}$/.test(normalized)) return null;
+	const rows = readJsonLines(RECEIPTS_FILE);
+	for (let i = rows.length - 1; i >= 0; i--) {
+		if (rows[i] && String(rows[i].ref || '').toUpperCase() === normalized) {
+			return rows[i];
+		}
+	}
+	return null;
+}
+
+function escapeHtml(value) {
+	return String(value ?? '')
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
 }
 
 function readJsonLines(filePath) {
@@ -281,6 +335,22 @@ function sanitizeOriginalName(rawName, fallback) {
 function hasPdfMagicBytes(buffer) {
 	return Buffer.isBuffer(buffer) && buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
 }
+
+// helper: verify ISO BMFF ftyp box for HEIC/HEIF/AVIF images
+const HEIF_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'avif', 'avis']);
+function hasHeifMagicBytes(buffer) {
+	if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+	if (buffer.subarray(4, 8).toString('ascii') !== 'ftyp') return false;
+	const majorBrand = buffer.subarray(8, 12).toString('ascii').toLowerCase();
+	return HEIF_BRANDS.has(majorBrand);
+}
+
+function isHeifMimeOrExt(mimetype, ext) {
+	return ['image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence'].includes(mimetype)
+		|| ['.heic', '.heif'].includes(ext);
+}
+
+const OFFICE_DOC_EXTS = new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pages', '.odt', '.rtf']);
 
 // helper: short human-readable receipt reference from a PaymentIntent ID
 function formatPaymentReference(piId) {
@@ -409,7 +479,7 @@ function cleanupExpiredJobs() {
 
 // Helper: check if file is an image
 function isImageFile(mimetype) {
-	return ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/webp'].includes(mimetype);
+	return ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/webp', 'image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence'].includes(mimetype);
 }
 
 // Helper: compute orientation-aware paper dimensions and centered draw box
@@ -534,35 +604,58 @@ app.get('/health', (req, res) => {
 	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, printerMode: getPrinterConfig().mode, uptimeSec: Math.round(process.uptime()) });
 });
 
-// GET /metrics/pilot -> aggregated zero-PII pilot metrics & deletion audit counts
+// GET /metrics/pilot -> aggregated zero-PII pilot metrics, CRA CA$30K tracker & deletion audit counts
 app.get('/metrics/pilot', (req, res) => {
 	const events = readJsonLines(PILOT_METRICS_FILE);
 	const audits = readJsonLines(DELETION_AUDIT_FILE);
+	const cutoffMs = Date.now() - ROLLING_4Q_MS;
 	let completedJobs = 0;
 	let failedJobs = 0;
+	let preauthVoidedCount = 0;
 	let totalPagesPrinted = 0;
 	let grossSubtotalCents = 0;
 	let totalTaxCents = 0;
 	let grossTotalCents = 0;
 	let colorJobs = 0;
 	let duplexJobs = 0;
+	let rolling4QGrossRevenueCents = 0;
+	let estimatedStripeFeeCents = 0;
+	let estimatedConsumablesCents = 0;
 
 	for (const ev of events) {
+		const evTs = ev && ev.ts ? Date.parse(ev.ts) : NaN;
+		const inRolling4Q = Number.isFinite(evTs) ? evTs >= cutoffMs : true;
 		if (ev.outcome === 'completed') {
 			completedJobs += 1;
 			const sheets = (Number(ev.numPages) || 0) * (Number(ev.copies) || 1);
+			const sub = Number(ev.subtotalCents) || 0;
+			const tax = Number(ev.taxCents) || 0;
+			const tot = Number(ev.totalCents) || 0;
 			totalPagesPrinted += sheets;
-			grossSubtotalCents += Number(ev.subtotalCents) || 0;
-			totalTaxCents += Number(ev.taxCents) || 0;
-			grossTotalCents += Number(ev.totalCents) || 0;
+			grossSubtotalCents += sub;
+			totalTaxCents += tax;
+			grossTotalCents += tot;
 			if (ev.isColor) colorJobs += 1;
 			if (ev.isDuplex) duplexJobs += 1;
+			if (inRolling4Q) {
+				rolling4QGrossRevenueCents += sub;
+				if (tot > 0) {
+					estimatedStripeFeeCents += Math.round(tot * 0.029) + 30;
+				}
+				estimatedConsumablesCents += sheets * (ev.isColor ? COGS_PER_PAGE_COLOR_CENTS : COGS_PER_PAGE_BW_CENTS);
+			}
 		} else if (ev.outcome === 'failed') {
 			failedJobs += 1;
+		} else if (ev.outcome === 'preauth_voided') {
+			preauthVoidedCount += 1;
 		}
 	}
 
 	const totalJobs = completedJobs + failedJobs;
+	const craThresholdPct = Number(((rolling4QGrossRevenueCents / CRA_THRESHOLD_CENTS) * 100).toFixed(2));
+	const craThresholdWarning = rolling4QGrossRevenueCents >= Math.round(CRA_THRESHOLD_CENTS * 0.8);
+	const craThresholdAlert = rolling4QGrossRevenueCents >= CRA_THRESHOLD_CENTS;
+	const estimatedNetContributionCents = rolling4QGrossRevenueCents - estimatedStripeFeeCents - estimatedConsumablesCents;
 	const deletionByReason = {};
 	for (const a of audits) {
 		const reason = String(a.reason || 'unknown');
@@ -573,6 +666,7 @@ app.get('/metrics/pilot', (req, res) => {
 		totalJobs,
 		completedJobs,
 		failedJobs,
+		preauthVoidedCount,
 		failureRate: totalJobs > 0 ? Number((failedJobs / totalJobs).toFixed(4)) : 0,
 		totalPagesPrinted,
 		grossSubtotalCents,
@@ -581,10 +675,89 @@ app.get('/metrics/pilot', (req, res) => {
 		avgTicketCents: completedJobs > 0 ? Math.round(grossTotalCents / completedJobs) : 0,
 		colorShare: completedJobs > 0 ? Number((colorJobs / completedJobs).toFixed(4)) : 0,
 		duplexShare: completedJobs > 0 ? Number((duplexJobs / completedJobs).toFixed(4)) : 0,
+		craTracker: {
+			thresholdCents: CRA_THRESHOLD_CENTS,
+			rolling4QGrossRevenueCents,
+			thresholdPct: craThresholdPct,
+			warning80Pct: craThresholdWarning,
+			thresholdExceeded: craThresholdAlert,
+			actionNote: craThresholdAlert
+				? 'CRA CA$30,000 small-supplier threshold exceeded — register for GST/HST within 29 days and verify with a Canadian CPA.'
+				: craThresholdWarning
+					? 'Approaching 80% of CRA CA$30,000 small-supplier threshold — prepare GST/HST registration.'
+					: 'Below CRA CA$30,000 rolling 4-quarter threshold.',
+		},
+		marginEstimate: {
+			rolling4QGrossSubtotalCents: rolling4QGrossRevenueCents,
+			estimatedStripeFeeCents,
+			estimatedConsumablesCents,
+			estimatedNetContributionCents,
+			costAssumptions: {
+				stripeFeeModel: '2.9% of gross charged + 30 cents per completed job (CAD standard)',
+				cogsPerPageBwCents: COGS_PER_PAGE_BW_CENTS,
+				cogsPerPageColorCents: COGS_PER_PAGE_COLOR_CENTS,
+			},
+			reconciliationNote: 'Estimates only — reconcile against actual Stripe balance transactions and supplier invoices before CRA tax filings.',
+		},
 		currency: CURRENCY,
 		deletionEvents: audits.length,
 		deletionByReason,
 	});
+});
+
+// GET /receipt/:ref -> zero-PII itemized GST/HST receipt (HTML printable, or ?format=json)
+app.get('/receipt/:ref', (req, res) => {
+	const ref = String(req.params.ref || '').trim().toUpperCase();
+	if (!/^[A-Z0-9]{6}$/.test(ref)) {
+		return res.status(400).json({ error: 'Invalid receipt reference.' });
+	}
+	const receipt = findReceiptByRef(ref);
+	if (!receipt) {
+		return res.status(404).json({ error: 'Receipt not found.' });
+	}
+	if (req.query.format === 'json') {
+		return res.json(receipt);
+	}
+	const fmtMoney = (cents) => `${String(receipt.currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
+	const taxRatePct = (Number(receipt.taxRateBps || 0) / 100).toFixed(2).replace(/\.00$/, '');
+	const modeText = `${receipt.isColor ? 'Color' : 'Black & White'}, ${receipt.paperSize === 'legal' ? 'Legal' : 'Letter'}, ${receipt.isDuplex ? 'Double-sided' : 'Single-sided'}`;
+	const bnLine = receipt.businessTaxId ? `<div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} #</span><span>${escapeHtml(receipt.businessTaxId)}</span></div>` : '';
+	const supportLine = receipt.supportContact ? `<p class="hint">Support: ${escapeHtml(receipt.supportContact)}</p>` : '';
+	const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>InkDrop Receipt ${escapeHtml(receipt.ref)}</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="theme-light">
+  <main class="card card-upload stack-md receipt-card">
+    <div class="text-center stack-sm">
+      <h1 class="brand-title">InkDrop</h1>
+      <p class="brand-subtitle">Itemized Print Receipt</p>
+    </div>
+    <div class="receipt-rows">
+      <div class="receipt-row"><span>Reference</span><strong>${escapeHtml(receipt.ref)}</strong></div>
+      <div class="receipt-row"><span>Date (UTC)</span><span>${escapeHtml(String(receipt.ts || '').replace('T', ' ').slice(0, 19))}</span></div>
+      <div class="receipt-row"><span>Document</span><span>${Number(receipt.numPages)} page(s) &times; ${Number(receipt.copies)} cop${Number(receipt.copies) === 1 ? 'y' : 'ies'}</span></div>
+      <div class="receipt-row"><span>Options</span><span>${escapeHtml(modeText)}</span></div>
+      <div class="receipt-row"><span>Subtotal</span><span>${escapeHtml(fmtMoney(receipt.subtotalCents))}</span></div>
+      <div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} (${escapeHtml(taxRatePct)}%${receipt.taxInclusive ? ' incl.' : ''})</span><span>${escapeHtml(fmtMoney(receipt.taxCents))}</span></div>
+      <div class="receipt-row receipt-total"><strong>Total</strong><strong>${escapeHtml(fmtMoney(receipt.totalCents))}</strong></div>
+      ${bnLine}
+    </div>
+    <p class="trust-note">Privacy notice: This receipt stores no filename, email, IP address, or print code. Your uploaded file was deleted after printing.</p>
+    ${supportLine}
+    <div class="row-justify-center no-print">
+      <button type="button" class="btn btn-primary" onclick="window.print()">Print / Save PDF</button>
+      <a href="/" class="btn btn-soft">Back to Upload</a>
+    </div>
+  </main>
+</body>
+</html>`;
+	res.setHeader('Cache-Control', 'no-store');
+	return res.type('html').send(html);
 });
 
 // GET /printer/status -> check cabinet printer readiness (IPP Get-Printer-Attributes or simulate/pjl status)
@@ -654,7 +827,8 @@ app.post('/upload', (req, res, next) => {
 		const mimetype = String(req.file.mimetype || '').toLowerCase();
 		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
 		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
-		const looksLikeImage = isImageFile(mimetype) || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp'].includes(ext));
+		const looksLikeHeif = isHeifMimeOrExt(mimetype, ext);
+		const looksLikeImage = isImageFile(mimetype) || looksLikeHeif || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'].includes(ext));
 
 		if (looksLikePdf) {
 			if (!hasPdfMagicBytes(req.file.buffer)) {
@@ -676,11 +850,27 @@ app.post('/upload', (req, res, next) => {
 				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
 			}
 		} else if (looksLikeImage) {
+			if (looksLikeHeif && !hasHeifMagicBytes(req.file.buffer)) {
+				return res.status(400).json({ error: 'Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.' });
+			}
 			isImage = true;
-			pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
+			try {
+				pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
+			} catch (imgErr) {
+				if (looksLikeHeif) {
+					return res.status(415).json({
+						error: 'This HEIC/HEIF photo uses a codec not yet available on this server. On iPhone, share or save it as JPG or PDF and re-upload.',
+					});
+				}
+				throw imgErr;
+			}
 			numPages = 1;
+		} else if (OFFICE_DOC_EXTS.has(ext)) {
+			return res.status(400).json({
+				error: 'Office documents (.docx, .xlsx, .pptx, etc.) are not converted directly to protect your layout from font shifts. Please save/export as PDF and re-upload.',
+			});
 		} else {
-			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP).' });
+			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC).' });
 		}
 
 		const codes = readCodes();
@@ -690,11 +880,32 @@ app.post('/upload', (req, res, next) => {
 		writtenFilePath = path.join(uploadsDir, uniqueFilename);
 		fs.writeFileSync(writtenFilePath, pdfBuffer);
 
+		const rawPrefCopies = parseInt(req.body?.preferredCopies, 10);
+		const prefCopies = Number.isInteger(rawPrefCopies) && rawPrefCopies >= 1 && rawPrefCopies <= 99 ? rawPrefCopies : null;
+		const prefColor = req.body?.preferredColor === 'color' || req.body?.preferredColor === 'true'
+			? true
+			: (req.body?.preferredColor === 'bw' || req.body?.preferredColor === 'false' ? false : null);
+		const prefPaper = String(req.body?.preferredPaper || '').toLowerCase() === 'legal'
+			? 'legal'
+			: (String(req.body?.preferredPaper || '').toLowerCase() === 'letter' ? 'letter' : null);
+		const prefDuplex = req.body?.preferredDuplex === 'true' || req.body?.preferredDuplex === true
+			? (numPages > 1)
+			: (req.body?.preferredDuplex === 'false' || req.body?.preferredDuplex === false ? false : null);
+		const preferredOptions = (prefCopies !== null || prefColor !== null || prefPaper !== null || prefDuplex !== null)
+			? {
+				copies: prefCopies ?? 1,
+				isColor: prefColor ?? false,
+				paperSize: prefPaper ?? 'letter',
+				isDuplex: prefDuplex ?? false,
+			}
+			: null;
+
 		codes[printCode] = {
 			filename: uniqueFilename,
 			originalName,
 			numPages,
 			isImage,
+			...(preferredOptions ? { preferredOptions } : {}),
 			createdAt: Date.now(),
 		};
 		writeCodes(codes);
@@ -766,6 +977,7 @@ app.post('/get-job-details', async (req, res) => {
 		isImage: Boolean(job.isImage),
 		alreadyPaid,
 		paymentReference: alreadyPaid ? paymentReference : null,
+		preferredOptions: job.preferredOptions || null,
 		expiresAt,
 	});
 });
@@ -1043,8 +1255,8 @@ app.post('/print', async (req, res) => {
 
 		const amountBreakdown = job.amountBreakdown || null;
 		unlinkJobFile(job, 'printed');
-		recordPilotMetric({
-			outcome: 'completed',
+		const receiptPayload = {
+			ref: verifiedPaymentRef,
 			numPages: job.numPages,
 			copies: printOptions.copies,
 			isColor: printOptions.color === 'color',
@@ -1053,6 +1265,25 @@ app.post('/print', async (req, res) => {
 			subtotalCents: amountBreakdown ? amountBreakdown.subtotalCents : 0,
 			taxCents: amountBreakdown ? amountBreakdown.taxCents : 0,
 			totalCents: amountBreakdown ? amountBreakdown.totalCents : 0,
+			taxLabel: TAX_LABEL,
+			taxRateBps: TAX_RATE_BPS,
+			taxInclusive: TAX_INCLUSIVE,
+			currency: CURRENCY,
+			businessTaxId: BUSINESS_TAX_ID,
+			supportContact: SUPPORT_CONTACT,
+			protocol: printResult.protocol,
+		};
+		recordReceipt(receiptPayload);
+		recordPilotMetric({
+			outcome: 'completed',
+			numPages: receiptPayload.numPages,
+			copies: receiptPayload.copies,
+			isColor: receiptPayload.isColor,
+			paperSize: receiptPayload.paperSize,
+			isDuplex: receiptPayload.isDuplex,
+			subtotalCents: receiptPayload.subtotalCents,
+			taxCents: receiptPayload.taxCents,
+			totalCents: receiptPayload.totalCents,
 			taxLabel: TAX_LABEL,
 			protocol: printResult.protocol,
 		});
@@ -1067,6 +1298,7 @@ app.post('/print', async (req, res) => {
 			protocol: printResult.protocol,
 			printOptions,
 			paymentReference: verifiedPaymentRef,
+			receiptUrl: verifiedPaymentRef ? `/receipt/${verifiedPaymentRef}` : null,
 			subtotalCents: amountBreakdown ? amountBreakdown.subtotalCents : null,
 			taxCents: amountBreakdown ? amountBreakdown.taxCents : null,
 			totalCents: amountBreakdown ? amountBreakdown.totalCents : null,
@@ -1076,9 +1308,11 @@ app.post('/print', async (req, res) => {
 		});
 	} catch (err) {
 		// Release authorization if printing failed before capture so customer is never charged
+		let paymentVoided = false;
 		if (needsCapture && job.paymentIntentId) {
 			try {
 				await stripe.paymentIntents.cancel(job.paymentIntentId);
+				paymentVoided = true;
 				const failCodes = readCodes();
 				if (failCodes[rawCode]) {
 					failCodes[rawCode].paymentAuthorized = false;
@@ -1096,9 +1330,10 @@ app.post('/print', async (req, res) => {
 		});
 		console.error('Printing error:', err);
 		res.status(500).json({
-			error: needsCapture
-				? 'Failed to send to printer. Your payment hold has been released.'
+			error: paymentVoided
+				? 'Failed to send to printer. Your payment hold has been released — please try again when the printer is ready.'
 				: 'Failed to send to printer.',
+			paymentVoided,
 			paymentReference: verifiedPaymentRef,
 			supportContact: SUPPORT_CONTACT,
 		});
@@ -1119,8 +1354,50 @@ function getLocalIP() {
 	return 'localhost';
 }
 
+async function sweepStuckPreAuths({ nowMs = Date.now(), stripeClient = stripe, staleMs = PREAUTH_STALE_MS } = {}) {
+	const codes = readCodes();
+	let voided = 0;
+	let changed = false;
+	for (const [code, job] of Object.entries(codes)) {
+		if (printingCodes.has(code)) continue;
+		if (!job || !job.paymentIntentId) continue;
+		if (String(job.paymentIntentId).startsWith('pi_mock_')) continue;
+		if (job.printed === true || job.paid === true) continue;
+		const anchorTs = typeof job.paidAt === 'number' && job.paidAt > 0
+			? job.paidAt
+			: (typeof job.createdAt === 'number' ? job.createdAt : 0);
+		if (anchorTs <= 0 || nowMs - anchorTs < staleMs) continue;
+		try {
+			const pi = await stripeClient.paymentIntents.retrieve(job.paymentIntentId);
+			if (pi && pi.status === 'requires_capture') {
+				await stripeClient.paymentIntents.cancel(job.paymentIntentId);
+				job.paymentAuthorized = false;
+				job.preauthVoidedAt = nowMs;
+				job.lastPaymentEvent = 'preauth_auto_voided';
+				recordDeletionAudit('preauth_auto_voided', {
+					ageMinutes: Math.max(0, Math.round((nowMs - anchorTs) / 60000)),
+				});
+				recordPilotMetric({ outcome: 'preauth_voided' });
+				voided += 1;
+				changed = true;
+			}
+		} catch (err) {
+			console.warn('Stuck pre-auth sweep warning:', err.message);
+		}
+	}
+	if (changed) {
+		writeCodes(codes);
+	}
+	return { voided };
+}
+
 cleanupExpiredJobs();
-const cleanupTimer = setInterval(cleanupExpiredJobs, 15 * 60 * 1000);
+const cleanupTimer = setInterval(() => {
+	cleanupExpiredJobs();
+	if (!MOCK_PAYMENTS && hasRealStripeSecretKey()) {
+		sweepStuckPreAuths().catch((e) => console.warn('Pre-auth sweep failed:', e.message));
+	}
+}, 15 * 60 * 1000);
 if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 
 if (require.main === module) {
@@ -1136,7 +1413,11 @@ module.exports = {
 	calculateAmountCents,
 	sanitizeOriginalName,
 	hasPdfMagicBytes,
+	hasHeifMagicBytes,
 	cleanupExpiredJobs,
+	sweepStuckPreAuths,
+	recordReceipt,
+	findReceiptByRef,
 	convertImageToPdf,
 	fitImageToPaper,
 	refitPdfForPaper,

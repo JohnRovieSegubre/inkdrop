@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>InkDrop — Printable QR Table Tent &amp; Lobby Placard</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="theme-light">
+    <main class="card card-upload stack-lg placard-sheet">
+        <div class="stack-sm">
+            <h1 class="brand-title">InkDrop</h1>
+            <p class="brand-subtitle">Scan. Upload. Print in 60 seconds.</p>
+        </div>
+
+        <div id="placard-qr" class="placard-qr-wrap" aria-label="QR code to upload a document"></div>
+        <p id="placard-url" class="font-semibold break-words"></p>
+
+        <section class="placard-steps" aria-label="How to print">
+            <div class="placard-step">
+                <strong>1. Scan &amp; Upload</strong>
+                <p>Open your camera, scan the QR code, and pick a PDF or photo (JPG, PNG, WebP, HEIC).</p>
+            </div>
+            <div class="placard-step">
+                <strong>2. Get 6-Digit Code</strong>
+                <p>Preview your stepped price on your phone and take the 6-digit code to the kiosk.</p>
+            </div>
+            <div class="placard-step">
+                <strong>3. Pay &amp; Print</strong>
+                <p>Choose copies, color, and paper size, pay securely, and collect your pages.</p>
+            </div>
+        </section>
+
+        <section aria-label="Rates">
+            <table class="placard-rates">
+                <thead>
+                    <tr>
+                        <th>Print Option</th>
+                        <th id="placard-currency-head">Rate</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>First Page — Black &amp; White</td>
+                        <td id="rate-first-bw">—</td>
+                    </tr>
+                    <tr>
+                        <td>Additional Page — Black &amp; White</td>
+                        <td id="rate-addl-bw">—</td>
+                    </tr>
+                    <tr>
+                        <td>First Page — Color</td>
+                        <td id="rate-first-color">—</td>
+                    </tr>
+                    <tr>
+                        <td>Additional Page — Color</td>
+                        <td id="rate-addl-color">—</td>
+                    </tr>
+                    <tr>
+                        <td>Legal Paper / Double-Sided</td>
+                        <td id="rate-modifiers">—</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p id="placard-tax-note" class="hint" style="margin-top:0.4rem;"></p>
+        </section>
+
+        <p id="placard-trust" class="trust-note">
+            Privacy guarantee: Uploaded files are deleted automatically right after printing (or when your code expires).
+        </p>
+        <p id="placard-support" class="hint" hidden></p>
+
+        <div class="row-justify-center no-print">
+            <button type="button" class="btn btn-primary" onclick="window.print()">Print Placard</button>
+            <a href="/" class="btn btn-soft">Back to Upload</a>
+        </div>
+    </main>
+
+    <script>
+        // Minimal zero-dependency QR Code SVG encoder (ISO/IEC 18004, Versions 1-4, Byte mode, EC-L)
+        const QR = (() => {
+            const VERSIONS = [
+                null,
+                { size: 21, totalCw: 26, dataCw: 19, ecCw: 7, maxBytes: 17, align: [] },
+                { size: 25, totalCw: 44, dataCw: 34, ecCw: 10, maxBytes: 32, align: [6, 18] },
+                { size: 29, totalCw: 70, dataCw: 55, ecCw: 15, maxBytes: 53, align: [6, 22] },
+                { size: 33, totalCw: 100, dataCw: 80, ecCw: 20, maxBytes: 78, align: [6, 26] },
+            ];
+            const GF_EXP = new Uint8Array(512);
+            const GF_LOG = new Uint8Array(256);
+            let x = 1;
+            for (let i = 0; i < 255; i++) {
+                GF_EXP[i] = x;
+                GF_LOG[x] = i;
+                x <<= 1;
+                if (x & 0x100) x ^= 0x11d;
+            }
+            for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+
+            const gfMul = (a, b) => (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+            function rsGeneratorPoly(degree) {
+                let poly = [1];
+                for (let i = 0; i < degree; i++) {
+                    const next = new Array(poly.length + 1).fill(0);
+                    for (let j = 0; j < poly.length; j++) {
+                        next[j] ^= poly[j];
+                        next[j + 1] ^= gfMul(poly[j], GF_EXP[i]);
+                    }
+                    poly = next;
+                }
+                return poly;
+            }
+            function rsComputeEc(data, ecCount) {
+                const gen = rsGeneratorPoly(ecCount);
+                const rem = new Uint8Array(ecCount);
+                for (let i = 0; i < data.length; i++) {
+                    const factor = data[i] ^ rem[0];
+                    for (let j = 0; j < ecCount - 1; j++) rem[j] = rem[j + 1];
+                    rem[ecCount - 1] = 0;
+                    if (factor !== 0) {
+                        for (let j = 0; j < ecCount; j++) rem[j] ^= gfMul(gen[j + 1], factor);
+                    }
+                }
+                return rem;
+            }
+            function computeFormatBits(mask) {
+                const data = (0b01 << 3) | mask;
+                let rem = data << 10;
+                const poly = 0b10100110111;
+                for (let bit = 14; bit >= 10; bit--) {
+                    if ((rem >> bit) & 1) rem ^= poly << (bit - 10);
+                }
+                return ((data << 10) | rem) ^ 0b101010000010010;
+            }
+            function encodeBytes(text) {
+                if (typeof TextEncoder !== 'undefined') return Array.from(new TextEncoder().encode(text));
+                const out = [];
+                for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0xff);
+                return out;
+            }
+            function buildMatrix(text) {
+                const bytes = encodeBytes(text);
+                let ver = 0;
+                for (let v = 1; v <= 4; v++) {
+                    if (bytes.length <= VERSIONS[v].maxBytes) { ver = v; break; }
+                }
+                if (!ver) return null;
+                const spec = VERSIONS[ver];
+                const bits = [];
+                const pushBits = (val, len) => {
+                    for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
+                };
+                pushBits(0b0100, 4);
+                pushBits(bytes.length, 8);
+                for (const b of bytes) pushBits(b, 8);
+                const capBits = spec.dataCw * 8;
+                const term = Math.min(4, capBits - bits.length);
+                for (let i = 0; i < term; i++) bits.push(0);
+                while (bits.length % 8 !== 0) bits.push(0);
+                const dataCw = [];
+                for (let i = 0; i < bits.length; i += 8) {
+                    let byte = 0;
+                    for (let j = 0; j < 8; j++) byte = (byte << 1) | bits[i + j];
+                    dataCw.push(byte);
+                }
+                const padBytes = [0xec, 0x11];
+                let padIdx = 0;
+                while (dataCw.length < spec.dataCw) {
+                    dataCw.push(padBytes[padIdx % 2]);
+                    padIdx++;
+                }
+                const ecCw = rsComputeEc(dataCw, spec.ecCw);
+                const allCw = dataCw.concat(Array.from(ecCw));
+                const allBits = [];
+                for (const cw of allCw) {
+                    for (let i = 7; i >= 0; i--) allBits.push((cw >> i) & 1);
+                }
+                const size = spec.size;
+                const base = Array.from({ length: size }, () => new Int8Array(size));
+                const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+                const setFunc = (r, c, val) => {
+                    if (r < 0 || c < 0 || r >= size || c >= size) return;
+                    base[r][c] = val ? 1 : 0;
+                    isFunc[r][c] = 1;
+                };
+                const placeFinder = (row, col) => {
+                    for (let dr = -1; dr <= 7; dr++) {
+                        for (let dc = -1; dc <= 7; dc++) {
+                            const r = row + dr, c = col + dc;
+                            if (r < 0 || c < 0 || r >= size || c >= size) continue;
+                            const inSq = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+                            const dark = inSq && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+                            setFunc(r, c, dark ? 1 : 0);
+                        }
+                    }
+                };
+                placeFinder(0, 0);
+                placeFinder(0, size - 7);
+                placeFinder(size - 7, 0);
+                for (let i = 8; i < size - 8; i++) {
+                    setFunc(6, i, i % 2 === 0 ? 1 : 0);
+                    setFunc(i, 6, i % 2 === 0 ? 1 : 0);
+                }
+                if (spec.align.length === 2) {
+                    const center = spec.align[1];
+                    for (let dr = -2; dr <= 2; dr++) {
+                        for (let dc = -2; dc <= 2; dc++) {
+                            setFunc(center + dr, center + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1 ? 1 : 0);
+                        }
+                    }
+                }
+                for (let i = 0; i <= 8; i++) { if (i !== 6) { setFunc(8, i, 0); setFunc(i, 8, 0); } }
+                for (let i = size - 8; i < size; i++) { setFunc(8, i, 0); setFunc(i, 8, 0); }
+                setFunc(4 * ver + 9, 8, 1);
+                let bitIdx = 0, up = true;
+                for (let col = size - 1; col >= 1; col -= 2) {
+                    if (col === 6) col--;
+                    for (let step = 0; step < size; step++) {
+                        const row = up ? (size - 1 - step) : step;
+                        for (let dx = 0; dx < 2; dx++) {
+                            const c = col - dx;
+                            if (!isFunc[row][c]) base[row][c] = bitIdx < allBits.length ? allBits[bitIdx++] : 0;
+                        }
+                    }
+                    up = !up;
+                }
+                const maskFn = [
+                    (r, c) => (r + c) % 2 === 0,
+                    (r) => r % 2 === 0,
+                    (_, c) => c % 3 === 0,
+                    (r, c) => (r + c) % 3 === 0,
+                    (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+                    (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+                    (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+                    (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+                ];
+                let bestGrid = null, bestScore = Infinity;
+                for (let m = 0; m < 8; m++) {
+                    const g = base.map((row) => Int8Array.from(row));
+                    for (let r = 0; r < size; r++) {
+                        for (let c = 0; c < size; c++) {
+                            if (!isFunc[r][c] && maskFn[m](r, c)) g[r][c] ^= 1;
+                        }
+                    }
+                    const fmt = computeFormatBits(m);
+                    const fbit = (i) => (fmt >> i) & 1;
+                    for (let i = 0; i <= 5; i++) g[8][i] = fbit(14 - i);
+                    g[8][7] = fbit(8); g[8][8] = fbit(7); g[7][8] = fbit(6);
+                    for (let i = 9; i < 15; i++) g[14 - i][8] = fbit(14 - i);
+                    for (let i = 0; i < 8; i++) g[8][size - 1 - i] = fbit(i);
+                    for (let i = 0; i < 7; i++) g[size - 7 + i][8] = fbit(14 - i);
+                    g[4 * ver + 9][8] = 1;
+                    let score = 0, darkCount = 0;
+                    for (let r = 0; r < size; r++) {
+                        let runR = 1, runC = 1;
+                        for (let c = 0; c < size; c++) {
+                            darkCount += g[r][c];
+                            if (c > 0) {
+                                if (g[r][c] === g[r][c - 1]) runR++; else { if (runR >= 5) score += 3 + (runR - 5); runR = 1; }
+                                if (g[c][r] === g[c - 1][r]) runC++; else { if (runC >= 5) score += 3 + (runC - 5); runC = 1; }
+                            }
+                            if (r < size - 1 && c < size - 1) {
+                                const s = g[r][c] + g[r][c + 1] + g[r + 1][c] + g[r + 1][c + 1];
+                                if (s === 0 || s === 4) score += 3;
+                            }
+                        }
+                        if (runR >= 5) score += 3 + (runR - 5);
+                        if (runC >= 5) score += 3 + (runC - 5);
+                    }
+                    score += Math.floor(Math.abs((darkCount * 100) / (size * size) - 50) / 5) * 10;
+                    if (score < bestScore) { bestScore = score; bestGrid = g; }
+                }
+                return bestGrid;
+            }
+            function renderSvg(text) {
+                const grid = buildMatrix(text);
+                if (!grid) return null;
+                const size = grid.length, quiet = 2, dim = size + quiet * 2;
+                let pathData = '';
+                for (let r = 0; r < size; r++) {
+                    for (let c = 0; c < size; c++) {
+                        if (grid[r][c]) pathData += `M${c + quiet},${r + quiet}h1v1h-1z`;
+                    }
+                }
+                return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" role="img" aria-label="Upload QR code"><rect width="${dim}" height="${dim}" fill="#ffffff"/><path d="${pathData}" fill="#1a1a1a"/></svg>`;
+            }
+            return { renderSvg };
+        })();
+
+        const uploadUrl = `${window.location.origin}/`;
+        document.getElementById('placard-url').textContent = uploadUrl;
+        const qrSvg = QR.renderSvg(uploadUrl);
+        if (qrSvg) document.getElementById('placard-qr').innerHTML = qrSvg;
+
+        const fmt = (cents, cur) => `${String(cur || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
+        fetch('/config')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((cfg) => {
+                if (!cfg || !cfg.pricing) return;
+                const p = cfg.pricing;
+                document.getElementById('placard-currency-head').textContent = `Rate (${String(p.currency || 'cad').toUpperCase()})`;
+                document.getElementById('rate-first-bw').textContent = fmt(p.firstPageBw, p.currency);
+                document.getElementById('rate-addl-bw').textContent = fmt(p.bw, p.currency);
+                document.getElementById('rate-first-color').textContent = fmt(p.firstPageColor, p.currency);
+                document.getElementById('rate-addl-color').textContent = fmt(p.color, p.currency);
+                const legalPct = Math.round((Number(p.legalMultiplier || 1.25) - 1) * 100);
+                const duplexPct = Math.round((1 - Number(p.duplexDiscount || 0.95)) * 100);
+                document.getElementById('rate-modifiers').textContent = `+${legalPct}% Legal · −${duplexPct}% Duplex`;
+                const taxPct = (Number(p.taxRateBps || 0) / 100).toFixed(2).replace(/\.00$/, '');
+                document.getElementById('placard-tax-note').textContent =
+                    `Plus ${taxPct}% ${p.taxLabel || 'GST'}${p.taxInclusive ? ' (included)' : ''}. Minimum charge ${fmt(p.minChargeCents, p.currency)}.`;
+                if (cfg.jobTtlMinutes) {
+                    document.getElementById('placard-trust').textContent =
+                        `Privacy guarantee: Uploaded files are deleted automatically right after printing (or within ${cfg.jobTtlMinutes} minutes if unused).`;
+                }
+                if (cfg.supportContact) {
+                    const sup = document.getElementById('placard-support');
+                    sup.textContent = `Need help? ${cfg.supportContact}`;
+                    sup.hidden = false;
+                }
+            })
+            .catch(() => {});
+    </script>
+</body>
+</html>

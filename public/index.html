@@ -25,14 +25,14 @@
         <form id="upload-form" class="stack-lg">
             <div>
                 <label for="file-input" class="label">
-                    Choose a PDF or image (JPG, PNG, WebP, GIF, BMP)
+                    Choose a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC)
                     <span id="max-size-hint" class="hint-muted"></span>
                 </label>
                 <input
                     type="file"
                     id="file-input"
                     name="file"
-                    accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp"
+                    accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,.heic,.heif"
                     required
                     class="file-input"
                 />
@@ -42,8 +42,50 @@
             </button>
         </form>
         <div id="message-area" class="message"></div>
+        <div id="office-guide-box" class="office-guide" role="alert" hidden>
+            <p class="office-guide-title">Office file detected — export as PDF first</p>
+            <p class="hint">We require PDF or images so your fonts and page breaks never shift at the printer:</p>
+            <ul class="office-guide-list">
+                <li><strong>Microsoft Word:</strong> File &rarr; Save As / Print &rarr; <em>Save as PDF</em></li>
+                <li><strong>Google Docs:</strong> File &rarr; Download &rarr; <em>PDF Document (.pdf)</em></li>
+                <li><strong>Apple Pages:</strong> Share / File &rarr; Export To &rarr; <em>PDF</em></li>
+            </ul>
+            <button type="button" id="office-retry-btn" class="btn btn-secondary btn-full">Choose PDF Instead</button>
+        </div>
+        <section id="pricing-preview" class="pricing-preview" aria-label="Estimate print price" hidden>
+            <div class="pricing-preview-head">
+                <span class="label">Quick Price Estimate</span>
+                <span id="est-total" class="est-total">—</span>
+            </div>
+            <div class="preview-grid">
+                <label class="preview-field">Pages
+                    <input type="number" id="est-pages" min="1" max="500" value="1" class="preview-input" />
+                </label>
+                <label class="preview-field">Copies
+                    <input type="number" id="est-copies" min="1" max="99" value="1" class="preview-input" />
+                </label>
+                <label class="preview-field">Color
+                    <select id="est-color" class="preview-input">
+                        <option value="bw">B&amp;W</option>
+                        <option value="color">Color</option>
+                    </select>
+                </label>
+                <label class="preview-field">Paper
+                    <select id="est-paper" class="preview-input">
+                        <option value="letter">Letter</option>
+                        <option value="legal">Legal</option>
+                    </select>
+                </label>
+            </div>
+            <label class="preview-check">
+                <input type="checkbox" id="est-duplex" />
+                <span>Double-sided (2+ pages discount)</span>
+            </label>
+            <p id="est-breakdown" class="hint"></p>
+        </section>
         <p id="trust-copy" class="trust-note">
             Files are deleted automatically right after printing (or when your code expires). Prices include transparent stepped rates and tax shown before payment at the kiosk.
+            <a href="/placard.html" class="placard-link">Printable QR placard</a>
         </p>
     </div>
 
@@ -86,8 +128,83 @@
         const printerStatusPill = document.getElementById('printer-status-pill');
         const printerStatusText = document.getElementById('printer-status-text');
 
+        const pricingPreview = document.getElementById('pricing-preview');
+        const estPagesInput = document.getElementById('est-pages');
+        const estCopiesInput = document.getElementById('est-copies');
+        const estColorSelect = document.getElementById('est-color');
+        const estPaperSelect = document.getElementById('est-paper');
+        const estDuplexCheck = document.getElementById('est-duplex');
+        const estTotalEl = document.getElementById('est-total');
+        const estBreakdownEl = document.getElementById('est-breakdown');
+        const officeGuideBox = document.getElementById('office-guide-box');
+        const officeRetryBtn = document.getElementById('office-retry-btn');
+        const OFFICE_EXT_RE = /\.(docx?|xlsx?|pptx?|odt|rtf|pages|numbers|key)$/i;
+
+        function checkOfficeFile(file) {
+            if (file && OFFICE_EXT_RE.test(file.name || '')) {
+                officeGuideBox.hidden = false;
+                messageArea.textContent = '';
+                messageArea.className = 'message';
+                return true;
+            }
+            officeGuideBox.hidden = true;
+            return false;
+        }
+
+        fileInput.addEventListener('change', () => {
+            checkOfficeFile(fileInput.files[0]);
+        });
+
+        officeRetryBtn.addEventListener('click', () => {
+            fileInput.value = '';
+            officeGuideBox.hidden = true;
+            fileInput.click();
+        });
+
         let maxUploadMb = 25;
         let jobTtlMinutes = 120;
+        let activePricing = null;
+
+        function fmtMoney(cents, currency) {
+            return `${String(currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
+        }
+
+        function updatePriceEstimate() {
+            if (!activePricing) return;
+            const numPages = Math.max(1, parseInt(estPagesInput.value, 10) || 1);
+            const copies = Math.min(99, Math.max(1, parseInt(estCopiesInput.value, 10) || 1));
+            const isColor = estColorSelect.value === 'color';
+            const paperSize = estPaperSelect.value === 'legal' ? 'legal' : 'letter';
+            const isDuplex = estDuplexCheck.checked && numPages > 1;
+            const firstPage = isColor ? Number(activePricing.firstPageColor || 129) : Number(activePricing.firstPageBw || 109);
+            const extraPage = isColor ? Number(activePricing.color || 50) : Number(activePricing.bw || 25);
+            let perCopy = firstPage + Math.max(0, numPages - 1) * extraPage;
+            if (paperSize === 'legal') perCopy *= Number(activePricing.legalMultiplier || 1.25);
+            if (isDuplex) perCopy *= Number(activePricing.duplexDiscount || 0.95);
+            const baseCents = Math.max(Math.round(perCopy * copies), Number(activePricing.minChargeCents || 109));
+            const rateBps = Number(activePricing.taxRateBps || 0);
+            const taxLabel = activePricing.taxLabel || 'GST';
+            let subtotalCents = baseCents;
+            let taxCents = 0;
+            let totalCents = baseCents;
+            if (rateBps > 0) {
+                if (activePricing.taxInclusive) {
+                    taxCents = Math.round((totalCents * rateBps) / (10000 + rateBps));
+                    subtotalCents = totalCents - taxCents;
+                } else {
+                    taxCents = Math.round((subtotalCents * rateBps) / 10000);
+                    totalCents = subtotalCents + taxCents;
+                }
+            }
+            const ratePct = (rateBps / 100).toFixed(2).replace(/\.00$/, '');
+            estTotalEl.textContent = fmtMoney(totalCents, activePricing.currency);
+            estBreakdownEl.textContent = `Subtotal ${fmtMoney(subtotalCents, activePricing.currency)} + ${taxLabel} (${ratePct}%) ${fmtMoney(taxCents, activePricing.currency)}`;
+        }
+
+        [estPagesInput, estCopiesInput, estColorSelect, estPaperSelect, estDuplexCheck].forEach((el) => {
+            el.addEventListener('input', updatePriceEstimate);
+            el.addEventListener('change', updatePriceEstimate);
+        });
         let expiryTimer = null;
         let copyFeedbackTimer = null;
         let printerPollTimer = null;
@@ -217,6 +334,11 @@
                 if (cfg && Number.isFinite(cfg.jobTtlMinutes) && cfg.jobTtlMinutes > 0) {
                     jobTtlMinutes = cfg.jobTtlMinutes;
                 }
+                if (cfg && cfg.pricing) {
+                    activePricing = cfg.pricing;
+                    pricingPreview.hidden = false;
+                    updatePriceEstimate();
+                }
             })
             .catch(() => {});
 
@@ -243,6 +365,9 @@
                 messageArea.className = 'message message-error';
                 return;
             }
+            if (checkOfficeFile(file)) {
+                return;
+            }
             if (file.size === 0) {
                 messageArea.textContent = 'Selected file is empty.';
                 messageArea.className = 'message message-error';
@@ -256,6 +381,10 @@
 
             const formData = new FormData();
             formData.append('file', file);
+            formData.append('preferredCopies', String(parseInt(estCopiesInput.value, 10) || 1));
+            formData.append('preferredColor', estColorSelect.value === 'color' ? 'color' : 'bw');
+            formData.append('preferredPaper', estPaperSelect.value === 'legal' ? 'legal' : 'letter');
+            formData.append('preferredDuplex', estDuplexCheck.checked ? 'true' : 'false');
             uploadButton.disabled = true;
 
             const controller = new AbortController();
@@ -275,6 +404,7 @@
                 printCodeDisplay.textContent = result.printCode;
                 uploadedFilenameDisplay.textContent = result.originalName || file.name;
                 pagesCountDisplay.textContent = result.numPages ?? '—';
+                if (Number.isInteger(result.numPages) && result.numPages > 0) { estPagesInput.value = String(result.numPages); updatePriceEstimate(); }
                 copyFeedback.textContent = '';
                 startExpiryCountdown(jobTtlMinutes);
 
