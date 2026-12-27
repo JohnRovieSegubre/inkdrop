@@ -42,6 +42,16 @@
             </button>
         </form>
         <div id="message-area" class="message"></div>
+        <div id="office-guide-box" class="office-guide" role="alert" hidden>
+            <p class="office-guide-title">Office file detected — export as PDF first</p>
+            <p class="hint">We require PDF or images so your fonts and page breaks never shift at the printer:</p>
+            <ul class="office-guide-list">
+                <li><strong>Microsoft Word:</strong> File &rarr; Save As / Print &rarr; <em>Save as PDF</em></li>
+                <li><strong>Google Docs:</strong> File &rarr; Download &rarr; <em>PDF Document (.pdf)</em></li>
+                <li><strong>Apple Pages:</strong> Share / File &rarr; Export To &rarr; <em>PDF</em></li>
+            </ul>
+            <button type="button" id="office-retry-btn" class="btn btn-secondary btn-full">Choose PDF Instead</button>
+        </div>
         <section id="pricing-preview" class="pricing-preview" aria-label="Estimate print price" hidden>
             <div class="pricing-preview-head">
                 <span class="label">Quick Price Estimate</span>
@@ -221,6 +231,30 @@
         const estDuplexCheck = document.getElementById('est-duplex');
         const estTotalEl = document.getElementById('est-total');
         const estBreakdownEl = document.getElementById('est-breakdown');
+        const officeGuideBox = document.getElementById('office-guide-box');
+        const officeRetryBtn = document.getElementById('office-retry-btn');
+        const OFFICE_EXT_RE = /\.(docx?|xlsx?|pptx?|odt|rtf|pages|numbers|key)$/i;
+
+        function checkOfficeFile(file) {
+            if (file && OFFICE_EXT_RE.test(file.name || '')) {
+                officeGuideBox.hidden = false;
+                messageArea.textContent = '';
+                messageArea.className = 'message';
+                return true;
+            }
+            officeGuideBox.hidden = true;
+            return false;
+        }
+
+        fileInput.addEventListener('change', () => {
+            checkOfficeFile(fileInput.files[0]);
+        });
+
+        officeRetryBtn.addEventListener('click', () => {
+            fileInput.value = '';
+            officeGuideBox.hidden = true;
+            fileInput.click();
+        });
 
         const expCopiesInput = document.getElementById('exp-copies');
         const expColorSelect = document.getElementById('exp-color');
@@ -863,6 +897,9 @@
                 messageArea.className = 'message message-error';
                 return;
             }
+            if (checkOfficeFile(file)) {
+                return;
+            }
             if (file.size === 0) {
                 messageArea.textContent = 'Selected file is empty.';
                 messageArea.className = 'message message-error';
@@ -876,6 +913,10 @@
 
             const formData = new FormData();
             formData.append('file', file);
+            formData.append('preferredCopies', String(parseInt(estCopiesInput.value, 10) || 1));
+            formData.append('preferredColor', estColorSelect.value === 'color' ? 'color' : 'bw');
+            formData.append('preferredPaper', estPaperSelect.value === 'legal' ? 'legal' : 'letter');
+            formData.append('preferredDuplex', estDuplexCheck.checked ? 'true' : 'false');
             uploadButton.disabled = true;
 
             const controller = new AbortController();
