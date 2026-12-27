@@ -22,7 +22,7 @@ const express = require('express');
 const multer = require('multer');
 const { PDFDocument } = require('pdf-lib');
 const sharp = require('sharp');
-const { getPrinterConfig, checkPrinterReady, validatePrintJob, getJobAttributes, sendPrintJob } = require('./printer');
+const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
 const { createStore } = require('./db');
 const {
 	generatePreviewToken,
@@ -99,12 +99,7 @@ const HEARTBEAT_WEBHOOK_SECRET = String(process.env.HEARTBEAT_WEBHOOK_SECRET || 
 const HEARTBEAT_INTERVAL_SEC = Math.max(30, parsePositiveInt(process.env.HEARTBEAT_INTERVAL_SECONDS, 300) || 300);
 const HEARTBEAT_DEBOUNCE_SEC = Math.max(0, parsePositiveInt(process.env.HEARTBEAT_DEBOUNCE_SECONDS, 900));
 const HEARTBEAT_LOW_TONER_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_TONER_PCT, 15));
-const KIOSK_ID = String(process.env.KIOSK_ID || '').trim() || null;
-const VENUE_NAME = String(process.env.VENUE_NAME || '').trim() || null;
-const HEARTBEAT_TIMEOUT_MS = Math.max(1000, parsePositiveInt(process.env.HEARTBEAT_TIMEOUT_MS, 10000) || 10000);
 const HEARTBEAT_LOW_DISK_PCT = Math.min(100, parsePositiveInt(process.env.HEARTBEAT_LOW_DISK_PCT, 10));
-const IPP_JOB_POLL_INTERVAL_MS = Math.max(100, parsePositiveInt(process.env.IPP_JOB_POLL_INTERVAL_MS, 1500) || 1500);
-const IPP_JOB_POLL_TIMEOUT_MS = Math.max(1000, parsePositiveInt(process.env.IPP_JOB_POLL_TIMEOUT_MS, 60000) || 60000);
 
 function parsePromoVouchers(raw) {
 	const map = new Map();
@@ -145,125 +140,12 @@ function getConfiguredVouchers() {
 const MIN_CHARGE_CENTS = Math.max(50, parsePositiveInt(process.env.MIN_CHARGE_CENTS, 109));
 const CURRENCY = String(process.env.CURRENCY || 'cad').trim().toLowerCase() || 'cad';
 const SUPPORT_CONTACT = String(process.env.SUPPORT_CONTACT || '').trim() || null;
-if (!MOCK_PAYMENTS && !SUPPORT_CONTACT) {
-	console.warn('Warning: SUPPORT_CONTACT is not set in .env while MOCK_PAYMENTS=false — customer receipts and payment errors will omit a venue support contact.');
-}
-function parseNonNegativeInt(val, fallback = 0) {
-	const n = parseInt(String(val ?? ''), 10);
-	return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-const BUSINESS_TAX_ID = String(process.env.BUSINESS_TAX_ID || '').trim() || null;
-const HAS_EXPLICIT_TAX_RATE = process.env.TAX_RATE_BPS !== undefined && String(process.env.TAX_RATE_BPS).trim() !== '';
-const RAW_TAX_RATE_BPS = HAS_EXPLICIT_TAX_RATE ? parseNonNegativeInt(process.env.TAX_RATE_BPS, 0) : (BUSINESS_TAX_ID ? 500 : 0);
-const TAX_RATE_BPS = BUSINESS_TAX_ID ? RAW_TAX_RATE_BPS : 0;
-if (!MOCK_PAYMENTS && HAS_EXPLICIT_TAX_RATE && RAW_TAX_RATE_BPS > 0 && !BUSINESS_TAX_ID) {
-	throw new Error('TAX_RATE_BPS > 0 requires BUSINESS_TAX_ID (CRA GST/HST BN) when MOCK_PAYMENTS=false.');
-}
+const TAX_RATE_BPS = parsePositiveInt(process.env.TAX_RATE_BPS, 500);
 const TAX_LABEL = String(process.env.TAX_LABEL || 'GST').trim() || 'GST';
 const TAX_INCLUSIVE = process.env.TAX_INCLUSIVE === 'true';
+const BUSINESS_TAX_ID = String(process.env.BUSINESS_TAX_ID || '').trim() || null;
 const MAX_COPIES = 99;
 const ALLOWED_PAPER_SIZES = new Set(['letter', 'legal']);
-
-const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-
-function timingSafeSecretMatch(provided, expected) {
-	if (!provided || !expected) return false;
-	const a = crypto.createHash('sha256').update(String(provided)).digest();
-	const b = crypto.createHash('sha256').update(String(expected)).digest();
-	return crypto.timingSafeEqual(a, b);
-}
-
-function requireAdminOrLocalhost(req, res, next) {
-	const adminKey = String(process.env.ADMIN_API_KEY || '').trim();
-	if (adminKey) {
-		const authHeader = String(req.headers.authorization || '').trim();
-		const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-		const headerKey = String(req.headers['x-admin-api-key'] || '').trim();
-		const provided = bearer || headerKey;
-		if (provided && timingSafeSecretMatch(provided, adminKey)) {
-			return next();
-		}
-		return res.status(401).json({ error: 'Unauthorized.' });
-	}
-	const remoteAddr = String(req.socket?.remoteAddress || '');
-	const hasForwarded = Boolean(req.headers['x-forwarded-for']);
-	if (!hasForwarded && LOOPBACK_ADDRS.has(remoteAddr)) {
-		return next();
-	}
-	return res.status(403).json({ error: 'Admin endpoint is restricted to localhost when ADMIN_API_KEY is not configured.' });
-}
-
-const PRINTER_STATUS_CACHE_TTL_MS = parseNonNegativeInt(process.env.PRINTER_STATUS_CACHE_TTL_MS, 5000);
-let printerStatusCache = null;
-let printerStatusInFlight = null;
-
-function clearPrinterStatusCache() {
-	printerStatusCache = null;
-}
-
-async function getCachedPrinterReady() {
-	const now = Date.now();
-	if (PRINTER_STATUS_CACHE_TTL_MS > 0 && printerStatusCache && printerStatusCache.expiresAt > now) {
-		return printerStatusCache.value;
-	}
-	if (printerStatusInFlight) {
-		return printerStatusInFlight;
-	}
-	printerStatusInFlight = Promise.resolve()
-		.then(() => checkPrinterReady())
-		.then((status) => {
-			if (PRINTER_STATUS_CACHE_TTL_MS > 0) {
-				printerStatusCache = { value: status, expiresAt: Date.now() + PRINTER_STATUS_CACHE_TTL_MS };
-			}
-			return status;
-		})
-		.finally(() => {
-			printerStatusInFlight = null;
-		});
-	return printerStatusInFlight;
-}
-
-function checkRequestedCapabilities(capabilities, { isColor, isDuplex, paperSize } = {}) {
-	if (!capabilities || typeof capabilities !== 'object') return { ok: true, missing: [], reason: null };
-	const missing = [];
-	if (isColor && capabilities.colorSupported === false) missing.push('color');
-	if (isDuplex && capabilities.duplexSupported === false) missing.push('duplex');
-	if (paperSize === 'legal' && capabilities.legalSupported === false) missing.push('legal');
-	return missing.length === 0
-		? { ok: true, missing: [], reason: null }
-		: { ok: false, missing, reason: `Printer does not support requested option(s): ${missing.join(', ')}.` };
-}
-
-async function pollIppJobCompletion(jobId, {
-	getJobAttributesFn = getJobAttributes,
-	pollIntervalMs = IPP_JOB_POLL_INTERVAL_MS,
-	timeoutMs = IPP_JOB_POLL_TIMEOUT_MS,
-} = {}) {
-	if (jobId === undefined || jobId === null || jobId === '') {
-		const err = new Error('Printer did not return a job ID for completion verification.');
-		err.code = 'IPP_JOB_NO_ID';
-		throw err;
-	}
-	const deadline = Date.now() + timeoutMs;
-	while (true) {
-		const attrs = await getJobAttributesFn(jobId);
-		const state = Number(attrs?.jobState);
-		if (state === 9) return { completed: true, jobState: 9, jobStateName: attrs.jobStateName || 'completed', attrs };
-		if (state === 6 || state === 7 || state === 8) {
-			const err = new Error(`Printer job ${jobId} ended with state ${attrs.jobStateName || state}.`);
-			err.code = 'IPP_JOB_FAILED';
-			err.jobState = state;
-			err.jobStateReasons = attrs.jobStateReasons || [];
-			throw err;
-		}
-		if (Date.now() >= deadline) {
-			const err = new Error(`Timed out waiting for printer job ${jobId} to complete.`);
-			err.code = 'IPP_JOB_TIMEOUT';
-			throw err;
-		}
-		await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(50, deadline - Date.now()))));
-	}
-}
 
 // Baseline security headers
 app.use((req, res, next) => {
@@ -379,7 +261,6 @@ const heartbeatDispatcher = createHeartbeatDispatcher({
 	webhookUrl: HEARTBEAT_WEBHOOK_URL,
 	webhookSecret: HEARTBEAT_WEBHOOK_SECRET,
 	debounceMs: HEARTBEAT_DEBOUNCE_SEC * 1000,
-	timeoutMs: HEARTBEAT_TIMEOUT_MS,
 });
 
 function appendJsonLine(filePath, record) {
@@ -422,10 +303,6 @@ function recordReceipt(entry) {
 		isColor: Boolean(entry.isColor),
 		paperSize: String(entry.paperSize || 'letter').toLowerCase(),
 		isDuplex: Boolean(entry.isDuplex),
-		rawSubtotalCents: Number(entry.rawSubtotalCents ?? entry.subtotalCents) || 0,
-		discountCents: Number(entry.discountCents) || 0,
-		remainderWaivedCents: Number(entry.remainderWaivedCents) || 0,
-		voucherCode: entry.voucherCode ? String(entry.voucherCode).toUpperCase() : null,
 		subtotalCents: Number(entry.subtotalCents) || 0,
 		taxCents: Number(entry.taxCents) || 0,
 		totalCents: Number(entry.totalCents) || 0,
@@ -482,13 +359,8 @@ const pricing = {
 };
 
 // multer memory storage with explicit file-size cap
-const uploadStagingDir = path.join(uploadsDir, '.tmp');
-if (!fs.existsSync(uploadStagingDir)) fs.mkdirSync(uploadStagingDir, { recursive: true });
 const upload = multer({
-	storage: multer.diskStorage({
-		destination: (_req, _file, cb) => cb(null, uploadStagingDir),
-		filename: (_req, _file, cb) => cb(null, `up-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`),
-	}),
+	storage: multer.memoryStorage(),
 	limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
 });
 
@@ -524,7 +396,6 @@ function createRateLimiter(maxHits, windowMs = RATE_WINDOW_MS) {
 const PREVIEW_RATE_WINDOW_MS = 15 * 60 * 1000;
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
 const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60, PREVIEW_RATE_WINDOW_MS);
-const voucherLimiter = createRateLimiter(parsePositiveInt(process.env.VOUCHER_RATE_LIMIT, 15));
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
 
@@ -601,7 +472,6 @@ function unlinkJobFile(job, reason = 'ttl_expired') {
 function cleanupExpiredJobs() {
 	lookupLimiter.prune();
 	previewLimiter.prune();
-	voucherLimiter.prune();
 	uploadLimiter.prune();
 	paymentLimiter.prune();
 	const codes = readCodes();
@@ -811,12 +681,10 @@ app.get('/health', (req, res) => {
 });
 
 // GET /metrics/pilot -> aggregated zero-PII pilot metrics, CRA CA$30K tracker & deletion audit counts
-app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
+app.get('/metrics/pilot', (req, res) => {
 	const events = readJsonLines(PILOT_METRICS_FILE);
 	const audits = readJsonLines(DELETION_AUDIT_FILE);
 	const cutoffMs = Date.now() - ROLLING_4Q_MS;
-	let uploadedJobs = 0;
-	let mockJobsExcluded = 0;
 	let completedJobs = 0;
 	let failedJobs = 0;
 	let preauthVoidedCount = 0;
@@ -831,10 +699,6 @@ app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
 	let estimatedConsumablesCents = 0;
 
 	for (const ev of events) {
-		if (ev && ev.mock === true) {
-			if (ev.outcome === 'completed') mockJobsExcluded += 1;
-			continue;
-		}
 		const evTs = ev && ev.ts ? Date.parse(ev.ts) : NaN;
 		const inRolling4Q = Number.isFinite(evTs) ? evTs >= cutoffMs : true;
 		if (ev.outcome === 'completed') {
@@ -860,15 +724,10 @@ app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
 			failedJobs += 1;
 		} else if (ev.outcome === 'preauth_voided') {
 			preauthVoidedCount += 1;
-		} else if (ev.outcome === 'uploaded') {
-			uploadedJobs += 1;
 		}
 	}
 
 	const totalJobs = completedJobs + failedJobs;
-	const uploadToPaidConversionRate = uploadedJobs > 0
-		? Number(Math.min(1, completedJobs / uploadedJobs).toFixed(4))
-		: 0;
 	const craThresholdPct = Number(((rolling4QGrossRevenueCents / CRA_THRESHOLD_CENTS) * 100).toFixed(2));
 	const craThresholdWarning = rolling4QGrossRevenueCents >= Math.round(CRA_THRESHOLD_CENTS * 0.8);
 	const craThresholdAlert = rolling4QGrossRevenueCents >= CRA_THRESHOLD_CENTS;
@@ -881,9 +740,6 @@ app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
 
 	res.json({
 		totalJobs,
-		uploadedJobs,
-		uploadToPaidConversionRate,
-		mockJobsExcluded,
 		completedJobs,
 		failedJobs,
 		preauthVoidedCount,
@@ -941,13 +797,6 @@ app.get('/receipt/:ref', (req, res) => {
 	const fmtMoney = (cents) => `${String(receipt.currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
 	const taxRatePct = (Number(receipt.taxRateBps || 0) / 100).toFixed(2).replace(/\.00$/, '');
 	const modeText = `${receipt.isColor ? 'Color' : 'Black & White'}, ${receipt.paperSize === 'legal' ? 'Legal' : 'Letter'}, ${receipt.isDuplex ? 'Double-sided' : 'Single-sided'}`;
-	const hasDiscount = Number(receipt.discountCents) > 0;
-	const rawSubtotalLine = hasDiscount && Number(receipt.rawSubtotalCents) > 0
-		? `<div class="receipt-row"><span>Original Subtotal</span><span>${escapeHtml(fmtMoney(receipt.rawSubtotalCents))}</span></div>`
-		: '';
-	const discountLine = hasDiscount
-		? `<div class="receipt-row receipt-discount"><span>Promo${receipt.voucherCode ? ` (${escapeHtml(receipt.voucherCode)})` : ''}</span><span>-${escapeHtml(fmtMoney(receipt.discountCents))}</span></div>`
-		: '';
 	const bnLine = receipt.businessTaxId ? `<div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} #</span><span>${escapeHtml(receipt.businessTaxId)}</span></div>` : '';
 	const supportLine = receipt.supportContact ? `<p class="hint">Support: ${escapeHtml(receipt.supportContact)}</p>` : '';
 	const html = `<!DOCTYPE html>
@@ -969,8 +818,6 @@ app.get('/receipt/:ref', (req, res) => {
       <div class="receipt-row"><span>Date (UTC)</span><span>${escapeHtml(String(receipt.ts || '').replace('T', ' ').slice(0, 19))}</span></div>
       <div class="receipt-row"><span>Document</span><span>${Number(receipt.numPages)} page(s) &times; ${Number(receipt.copies)} cop${Number(receipt.copies) === 1 ? 'y' : 'ies'}</span></div>
       <div class="receipt-row"><span>Options</span><span>${escapeHtml(modeText)}</span></div>
-      ${rawSubtotalLine}
-      ${discountLine}
       <div class="receipt-row"><span>Subtotal</span><span>${escapeHtml(fmtMoney(receipt.subtotalCents))}</span></div>
       <div class="receipt-row"><span>${escapeHtml(receipt.taxLabel)} (${escapeHtml(taxRatePct)}%${receipt.taxInclusive ? ' incl.' : ''})</span><span>${escapeHtml(fmtMoney(receipt.taxCents))}</span></div>
       <div class="receipt-row receipt-total"><strong>Total</strong><strong>${escapeHtml(fmtMoney(receipt.totalCents))}</strong></div>
@@ -990,12 +837,10 @@ app.get('/receipt/:ref', (req, res) => {
 });
 
 // GET /telemetry -> live zero-PII printer supply, disk & uptime snapshot
-app.get('/telemetry', requireAdminOrLocalhost, async (req, res) => {
+app.get('/telemetry', async (req, res) => {
 	const snapshot = await collectTelemetry({
-		checkPrinterReadyFn: () => getCachedPrinterReady(),
+		checkPrinterReadyFn: () => checkPrinterReady(),
 		uploadsDir,
-		kioskId: KIOSK_ID,
-		venueName: VENUE_NAME,
 		lowTonerPct: HEARTBEAT_LOW_TONER_PCT,
 		lowDiskPct: HEARTBEAT_LOW_DISK_PCT,
 	});
@@ -1004,11 +849,6 @@ app.get('/telemetry', requireAdminOrLocalhost, async (req, res) => {
 
 // POST /voucher/validate -> check single-use promo code and preview discounted GST/total
 app.post('/voucher/validate', (req, res) => {
-	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
-	if (voucherLimiter.isLimited(clientIp)) {
-		return res.status(429).json({ error: 'Too many promo code attempts. Please wait a few minutes and try again.' });
-	}
-	voucherLimiter.record(clientIp);
 	const code = String(req.body?.voucherCode || '').trim().toUpperCase();
 	if (!code) return res.status(400).json({ error: 'Please enter a promo code.' });
 	const vouchers = getConfiguredVouchers();
@@ -1035,7 +875,7 @@ app.post('/voucher/validate', (req, res) => {
 // GET /printer/status -> check cabinet printer readiness (IPP Get-Printer-Attributes or simulate/pjl status)
 app.get('/printer/status', async (req, res) => {
 	try {
-		const status = await getCachedPrinterReady();
+		const status = await checkPrinterReady();
 		res.status(status.ready ? 200 : 503).json(status);
 	} catch (err) {
 		console.error('Printer status check failed:', err.message);
@@ -1088,14 +928,12 @@ app.post('/upload', (req, res, next) => {
 	});
 }, async (req, res) => {
 	if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+	if (!req.file.buffer || req.file.buffer.length === 0) {
+		return res.status(400).json({ error: 'Uploaded file is empty.' });
+	}
 
 	let writtenFilePath = null;
-	const stagedPath = req.file.path || null;
 	try {
-		const fileBuffer = stagedPath ? fs.readFileSync(stagedPath) : req.file.buffer;
-		if (!fileBuffer || fileBuffer.length === 0) {
-			return res.status(400).json({ error: 'Uploaded file is empty.' });
-		}
 		let pdfBuffer;
 		let numPages;
 		let isImage = false;
@@ -1106,10 +944,10 @@ app.post('/upload', (req, res, next) => {
 		const looksLikeImage = isImageFile(mimetype) || looksLikeHeif || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'].includes(ext));
 
 		if (looksLikePdf) {
-			if (!hasPdfMagicBytes(fileBuffer)) {
+			if (!hasPdfMagicBytes(req.file.buffer)) {
 				return res.status(400).json({ error: 'Invalid PDF file header. Please upload a valid PDF document.' });
 			}
-			pdfBuffer = fileBuffer;
+			pdfBuffer = req.file.buffer;
 			try {
 				const pdfDoc = await PDFDocument.load(pdfBuffer);
 				numPages = pdfDoc.getPageCount();
@@ -1125,12 +963,12 @@ app.post('/upload', (req, res, next) => {
 				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
 			}
 		} else if (looksLikeImage) {
-			if (looksLikeHeif && !hasHeifMagicBytes(fileBuffer)) {
+			if (looksLikeHeif && !hasHeifMagicBytes(req.file.buffer)) {
 				return res.status(400).json({ error: 'Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.' });
 			}
 			isImage = true;
 			try {
-				pdfBuffer = Buffer.from(await convertImageToPdf(fileBuffer));
+				pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
 			} catch (imgErr) {
 				if (looksLikeHeif) {
 					return res.status(415).json({
@@ -1186,12 +1024,6 @@ app.post('/upload', (req, res, next) => {
 			createdAt: Date.now(),
 		};
 		writeCodes(codes);
-		recordPilotMetric({
-			outcome: 'uploaded',
-			numPages,
-			isImage,
-			mock: MOCK_PAYMENTS,
-		});
 
 		res.json({ printCode, numPages, originalName, isImage, previewToken });
 	} catch (err) {
@@ -1200,10 +1032,6 @@ app.post('/upload', (req, res, next) => {
 		}
 		console.error('Error processing upload:', err);
 		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
-	} finally {
-		if (stagedPath) {
-			try { if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath); } catch (_) {}
-		}
 	}
 });
 
@@ -1258,10 +1086,6 @@ app.get('/preview/:code/:page', async (req, res) => {
 		});
 		return res.send(pngBuf);
 	} catch (err) {
-		if (err && err.code === 'PREVIEW_BUSY') {
-			res.setHeader('Retry-After', '2');
-			return res.status(429).json({ error: 'Preview renderer is busy. Please retry shortly.' });
-		}
 		console.error('Preview render error:', err.message);
 		return res.status(500).json({ error: 'Could not render page preview.' });
 	}
@@ -1325,7 +1149,6 @@ app.post('/get-job-details', async (req, res) => {
 		alreadyPaid,
 		paymentReference: alreadyPaid ? paymentReference : null,
 		preferredOptions: job.preferredOptions || null,
-		tier1Edits: job.tier1Edits || null,
 		expiresAt,
 	});
 });
@@ -1411,18 +1234,9 @@ app.post('/create-payment-intent', async (req, res) => {
 		isDuplex: requestedDuplex && parsedRange.pageCount > 1,
 		voucher: appliedVoucher,
 	});
-	let { subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
-	const rawSubtotalCents = breakdown.rawSubtotalCents ?? subtotalCents;
-	let remainderWaivedCents = 0;
-	if (appliedVoucher && totalCents > 0 && totalCents < 50) {
-		remainderWaivedCents = totalCents;
-		discountCents += remainderWaivedCents;
-		subtotalCents = 0;
-		taxCents = 0;
-		totalCents = 0;
-	}
+	const { subtotalCents, taxCents, totalCents, discountCents, effectiveDuplex } = breakdown;
 
-	// 100% single-use voucher (or 1-49c remainder auto-waived below Stripe 50c CAD min) -> bypass Stripe
+	// 100% single-use voucher -> bypass Stripe completely and authorize free print
 	if (appliedVoucher && totalCents === 0) {
 		const voucherPiId = `pi_voucher_${Date.now()}_${rawCode}`;
 		const voucherRef = formatPaymentReference(voucherPiId);
@@ -1440,7 +1254,7 @@ app.post('/create-payment-intent', async (req, res) => {
 			paperSize,
 			isDuplex: String(effectiveDuplex),
 		};
-		job.amountBreakdown = { rawSubtotalCents, subtotalCents, taxCents, totalCents, discountCents, remainderWaivedCents };
+		job.amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
 		writeCodes(codes);
 		return res.json({
 			paymentIntentId: job.paymentIntentId,
@@ -1448,8 +1262,6 @@ app.post('/create-payment-intent', async (req, res) => {
 			freeVoucher: true,
 			voucherCode: appliedVoucher.code,
 			discountCents,
-			remainderWaivedCents,
-			waivedRemainderCents: remainderWaivedCents,
 			subtotalCents,
 			taxCents,
 			totalCents,
@@ -1504,18 +1316,6 @@ app.post('/create-payment-intent', async (req, res) => {
 					printerStatus,
 				});
 			}
-			const capCheck = checkRequestedCapabilities(printerStatus.capabilities, {
-				isColor,
-				isDuplex: requestedDuplex && parsedRange.pageCount > 1,
-				paperSize,
-			});
-			if (!capCheck.ok) {
-				return res.status(422).json({
-					error: `${capCheck.reason} You have not been charged.`,
-					unsupportedCapabilities: capCheck.missing,
-					printerCapabilities: printerStatus.capabilities,
-				});
-			}
 		} catch (statusErr) {
 			return res.status(503).json({
 				error: 'Could not reach the cabinet printer. You have not been charged.',
@@ -1557,19 +1357,8 @@ app.post('/create-payment-intent', async (req, res) => {
 		}
 	}
 
-	const voucherReservationRef = appliedVoucher ? `res:${rawCode}:${piAttempt}` : null;
-	if (appliedVoucher) {
-		const reserved = store.redeemVoucher(appliedVoucher.code, {
-			discountCents,
-			paymentReference: voucherReservationRef,
-		});
-		if (!reserved) {
-			return res.status(409).json({ error: 'This single-use promo code has already been redeemed.' });
-		}
-	}
-
 	try {
-		const idempotencyKey = `inkdrop:${rawCode}:${copies}:${isColor}:${paperSize}:${effectiveDuplex}:${parsedRange.normalized}:${rotationDeg}:${fitMode}:${orientation}:${totalCents}:${piAttempt}`;
+		const idempotencyKey = `inkdrop:${rawCode}:${copies}:${isColor}:${paperSize}:${effectiveDuplex}:${totalCents}:${piAttempt}`;
 		const paymentIntent = await stripe.paymentIntents.create({
 			amount: totalCents,
 			currency: CURRENCY,
@@ -1593,19 +1382,13 @@ app.post('/create-payment-intent', async (req, res) => {
 		const latestCodes = readCodes();
 		if (!latestCodes[rawCode]) {
 			try { await stripe.paymentIntents.cancel(paymentIntent.id); } catch (_) {}
-			if (appliedVoucher && voucherReservationRef) {
-				store.releaseVoucherReservation(appliedVoucher.code, voucherReservationRef);
-			}
 			return res.status(404).json({ error: 'Print job expired or was removed.' });
 		}
 		latestCodes[rawCode].paymentIntentId = paymentIntent.id;
 		latestCodes[rawCode].piAttempt = piAttempt;
 		latestCodes[rawCode].amountBreakdown = { subtotalCents, taxCents, totalCents, discountCents };
 		latestCodes[rawCode].tier1Edits = tier1Edits;
-		if (appliedVoucher) {
-			latestCodes[rawCode].voucherCode = appliedVoucher.code;
-			latestCodes[rawCode].voucherReservationRef = voucherReservationRef;
-		}
+		if (appliedVoucher) latestCodes[rawCode].voucherCode = appliedVoucher.code;
 		writeCodes(latestCodes);
 
 		res.json({
@@ -1655,7 +1438,6 @@ app.post('/print', async (req, res) => {
 
 	let paymentIntent = null;
 	let needsCapture = false;
-	let printDispatched = false;
 	try {
 		let metadata = {};
 		if (isMockPi) {
@@ -1693,7 +1475,18 @@ app.post('/print', async (req, res) => {
 			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
 
-		// Prepare PDF + Tier 1 edits first so printedPageCount and duplex are final before IPP Validate-Job
+		// Pre-flight IPP Validate-Job (0x0004) in IPP mode before submitting document bytes
+		if (getPrinterConfig().mode === 'ipp') {
+			const validation = await validatePrintJob({
+				jobName: job.originalName || job.filename,
+				printOptions,
+			});
+			if (!validation.valid) {
+				throw new Error(validation.reason || 'Printer rejected requested print options.');
+			}
+		}
+
+		// Send PDF + printOptions via IPP (primary), PJL/9100 (fallback), or simulate
 		let pdfBuffer = fs.readFileSync(filePath);
 		if (job.isImage && printOptions.paperSize === 'Legal') {
 			pdfBuffer = await refitPdfForPaper(pdfBuffer, 'legal');
@@ -1703,9 +1496,6 @@ app.post('/print', async (req, res) => {
 			const edited = await applyTier1EditsToPdf(pdfBuffer, {
 				pageRange: job.tier1Edits.pageRange,
 				rotationDeg: job.tier1Edits.rotationDeg,
-				fitMode: job.tier1Edits.fitMode,
-				orientation: job.tier1Edits.orientation,
-				paperSize: printOptions.paperSize,
 			});
 			pdfBuffer = edited.buffer;
 			printedPageCount = edited.pageCount;
@@ -1713,36 +1503,10 @@ app.post('/print', async (req, res) => {
 				printOptions.duplex = 'None';
 			}
 		}
-
-		const opaqueJobName = `InkDrop-${verifiedPaymentRef || rawCode}`;
-		// Pre-flight IPP Validate-Job (0x0004) in IPP mode using final computed printOptions
-		if (getPrinterConfig().mode === 'ipp') {
-			const validation = await validatePrintJob({
-				jobName: opaqueJobName,
-				printOptions,
-			});
-			if (!validation.valid) {
-				throw new Error(validation.reason || 'Printer rejected requested print options.');
-			}
-			if (validation.substituted) {
-				const err = new Error('Printer would substitute requested print options (IPP 0x0001/0x0002).');
-				err.code = 'IPP_SUBSTITUTED_ATTRS';
-				throw err;
-			}
-		}
 		const printResult = await sendPrintJob(pdfBuffer, {
-			jobName: opaqueJobName,
+			jobName: job.originalName || job.filename,
 			printOptions,
 		});
-		printDispatched = true;
-		if (getPrinterConfig().mode === 'ipp') {
-			if (printResult.substituted) {
-				const err = new Error('Printer substituted requested print options (IPP 0x0001/0x0002).');
-				err.code = 'IPP_SUBSTITUTED_ATTRS';
-				throw err;
-			}
-			await pollIppJobCompletion(printResult.jobId);
-		}
 
 		// Capture authorized manual-capture PaymentIntent only after print submission succeeds
 		if (needsCapture) {
@@ -1751,17 +1515,10 @@ app.post('/print', async (req, res) => {
 
 		const amountBreakdown = job.amountBreakdown || null;
 		if (job.voucherCode && !isVoucherPi) {
-			const dCents = amountBreakdown ? amountBreakdown.discountCents || 0 : 0;
-			if (!store.finalizeVoucherPaymentRef(job.voucherCode, {
-				expectedRef: job.voucherReservationRef || null,
+			store.redeemVoucher(job.voucherCode, {
+				discountCents: amountBreakdown ? amountBreakdown.discountCents || 0 : 0,
 				paymentReference: verifiedPaymentRef,
-				discountCents: dCents,
-			})) {
-				store.redeemVoucher(job.voucherCode, {
-					discountCents: dCents,
-					paymentReference: verifiedPaymentRef,
-				});
-			}
+			});
 		}
 		unlinkJobFile(job, 'printed');
 		const receiptPayload = {
@@ -1771,10 +1528,6 @@ app.post('/print', async (req, res) => {
 			isColor: printOptions.color === 'color',
 			paperSize: printOptions.paperSize.toLowerCase(),
 			isDuplex: printOptions.duplex !== 'None',
-			rawSubtotalCents: amountBreakdown ? (amountBreakdown.rawSubtotalCents ?? amountBreakdown.subtotalCents) : 0,
-			discountCents: amountBreakdown ? (amountBreakdown.discountCents || 0) : 0,
-			remainderWaivedCents: amountBreakdown ? (amountBreakdown.remainderWaivedCents || 0) : 0,
-			voucherCode: job.voucherCode || null,
 			subtotalCents: amountBreakdown ? amountBreakdown.subtotalCents : 0,
 			taxCents: amountBreakdown ? amountBreakdown.taxCents : 0,
 			totalCents: amountBreakdown ? amountBreakdown.totalCents : 0,
@@ -1789,8 +1542,6 @@ app.post('/print', async (req, res) => {
 		recordReceipt(receiptPayload);
 		recordPilotMetric({
 			outcome: 'completed',
-			mock: Boolean(isMockPi || MOCK_PAYMENTS),
-			isVoucher: Boolean(isVoucherPi),
 			numPages: receiptPayload.numPages,
 			copies: receiptPayload.copies,
 			isColor: receiptPayload.isColor,
@@ -1822,9 +1573,9 @@ app.post('/print', async (req, res) => {
 			supportContact: SUPPORT_CONTACT,
 		});
 	} catch (err) {
-		// Release authorization only if printing failed BEFORE spooling dispatch
+		// Release authorization if printing failed before capture so customer is never charged
 		let paymentVoided = false;
-		if (!printDispatched && needsCapture && job.paymentIntentId) {
+		if (needsCapture && job.paymentIntentId) {
 			try {
 				await stripe.paymentIntents.cancel(job.paymentIntentId);
 				paymentVoided = true;
@@ -1837,28 +1588,7 @@ app.post('/print', async (req, res) => {
 			} catch (cancelErr) {
 				console.error('Failed to cancel uncaptured PaymentIntent after print failure:', cancelErr.message);
 			}
-		} else if (printDispatched && needsCapture && job.paymentIntentId) {
-			unlinkJobFile(job, 'printed');
-			const captureCodes = readCodes();
-			if (captureCodes[rawCode]) {
-				captureCodes[rawCode].printed = true;
-				captureCodes[rawCode].capturePending = true;
-				captureCodes[rawCode].printedAt = Date.now();
-				captureCodes[rawCode].lastCaptureError = String(err?.message || 'capture_failed').slice(0, 200);
-				writeCodes(captureCodes);
-			}
-			recordPilotMetric({ outcome: 'capture_pending', numPages: job.numPages, protocol: getPrinterConfig().mode });
-			console.error('Post-dispatch capture error (NOT voided):', err);
-			return res.status(500).json({
-				error: 'Your document was sent to the printer, but finalizing payment hit a temporary issue. Please keep your payment reference — do not reprint.',
-				paymentVoided: false,
-				printDispatched: true,
-				capturePending: true,
-				paymentReference: verifiedPaymentRef,
-				supportContact: SUPPORT_CONTACT,
-			});
 		}
-		if (!printDispatched) clearPrinterStatusCache();
 		recordPilotMetric({
 			outcome: 'failed',
 			numPages: job.numPages,
@@ -1914,19 +1644,15 @@ async function sweepStuckPreAuths({ nowMs = Date.now(), stripeClient = stripe, s
 					ageMinutes: Math.max(0, Math.round((nowMs - anchorTs) / 60000)),
 				});
 				recordPilotMetric({ outcome: 'preauth_voided' });
-				const fresh = readCodes()[code];
-				if (fresh && fresh.paymentIntentId === job.paymentIntentId) {
-					fresh.paymentAuthorized = false;
-					fresh.preauthVoidedAt = nowMs;
-					fresh.lastPaymentEvent = 'preauth_auto_voided';
-					store.upsertJob(code, fresh);
-				}
 				voided += 1;
 				changed = true;
 			}
 		} catch (err) {
 			console.warn('Stuck pre-auth sweep warning:', err.message);
 		}
+	}
+	if (changed) {
+		writeCodes(codes);
 	}
 	return { voided };
 }
@@ -1943,10 +1669,8 @@ if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 if (HEARTBEAT_WEBHOOK_URL && process.env.NODE_ENV !== 'test') {
 	const runHeartbeat = async () => {
 		const snapshot = await collectTelemetry({
-			checkPrinterReadyFn: () => getCachedPrinterReady(),
+			checkPrinterReadyFn: () => checkPrinterReady(),
 			uploadsDir,
-			kioskId: KIOSK_ID,
-			venueName: VENUE_NAME,
 			lowTonerPct: HEARTBEAT_LOW_TONER_PCT,
 			lowDiskPct: HEARTBEAT_LOW_DISK_PCT,
 		});
@@ -1976,9 +1700,6 @@ module.exports = {
 	hasHeifMagicBytes,
 	cleanupExpiredJobs,
 	sweepStuckPreAuths,
-	clearPrinterStatusCache,
-	checkRequestedCapabilities,
-	pollIppJobCompletion,
 	recordReceipt,
 	findReceiptByRef,
 	convertImageToPdf,

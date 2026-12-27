@@ -38,11 +38,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			voucher_code TEXT,
 			preview_token TEXT,
 			tier1_edits_json TEXT,
-			preferred_options_json TEXT,
-			capture_pending INTEGER NOT NULL DEFAULT 0,
-			printed_at INTEGER,
-			last_capture_error TEXT,
-			voucher_reservation_ref TEXT
+			preferred_options_json TEXT
 		);
 
 		CREATE TABLE IF NOT EXISTS stripe_events (
@@ -73,10 +69,6 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT'); } catch (_) {}
-	try { db.exec('ALTER TABLE jobs ADD COLUMN capture_pending INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
-	try { db.exec('ALTER TABLE jobs ADD COLUMN printed_at INTEGER'); } catch (_) {}
-	try { db.exec('ALTER TABLE jobs ADD COLUMN last_capture_error TEXT'); } catch (_) {}
-	try { db.exec('ALTER TABLE jobs ADD COLUMN voucher_reservation_ref TEXT'); } catch (_) {}
 
 	function rowToJob(row) {
 		if (!row) return null;
@@ -111,10 +103,6 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		if (row.preferred_options_json) {
 			try { job.preferredOptions = JSON.parse(row.preferred_options_json); } catch (_) {}
 		}
-		if (row.capture_pending) job.capturePending = true;
-		if (row.printed_at !== null && row.printed_at !== undefined) job.printedAt = row.printed_at;
-		if (row.last_capture_error) job.lastCaptureError = row.last_capture_error;
-		if (row.voucher_reservation_ref) job.voucherReservationRef = row.voucher_reservation_ref;
 		return job;
 	}
 
@@ -124,15 +112,13 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			paid, payment_authorized, printed, paid_at, payment_intent_id,
 			payment_reference, pi_attempt, expired_unprinted, preauth_voided_at,
 			last_payment_event, print_options_json, amount_breakdown_json, voucher_code,
-			preview_token, tier1_edits_json, preferred_options_json,
-			capture_pending, printed_at, last_capture_error, voucher_reservation_ref
+			preview_token, tier1_edits_json, preferred_options_json
 		) VALUES (
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?,
-			?, ?, ?, ?
+			?, ?, ?
 		)
 		ON CONFLICT(print_code) DO UPDATE SET
 			filename = excluded.filename,
@@ -155,11 +141,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			voucher_code = excluded.voucher_code,
 			preview_token = excluded.preview_token,
 			tier1_edits_json = excluded.tier1_edits_json,
-			preferred_options_json = excluded.preferred_options_json,
-			capture_pending = excluded.capture_pending,
-			printed_at = excluded.printed_at,
-			last_capture_error = excluded.last_capture_error,
-			voucher_reservation_ref = excluded.voucher_reservation_ref
+			preferred_options_json = excluded.preferred_options_json
 	`);
 
 	function upsertJob(code, job) {
@@ -185,11 +167,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			job.voucherCode ? String(job.voucherCode) : null,
 			job.previewToken ? String(job.previewToken) : null,
 			job.tier1Edits ? JSON.stringify(job.tier1Edits) : null,
-			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null,
-			job.capturePending ? 1 : 0,
-			typeof job.printedAt === 'number' ? job.printedAt : null,
-			job.lastCaptureError ? String(job.lastCaptureError) : null,
-			job.voucherReservationRef ? String(job.voucherReservationRef) : null
+			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null
 		);
 	}
 
@@ -341,25 +319,6 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		return res.changes > 0;
 	}
 
-	function finalizeVoucherPaymentRef(code, { expectedRef, paymentReference, discountCents } = {}) {
-		const normalized = String(code || '').trim().toUpperCase();
-		if (!normalized || !paymentReference) return false;
-		const stmt = expectedRef
-			? db.prepare(`UPDATE redeemed_vouchers SET payment_reference = ?, discount_cents = COALESCE(?, discount_cents) WHERE code = ? AND payment_reference = ?`)
-			: db.prepare(`UPDATE redeemed_vouchers SET payment_reference = ?, discount_cents = COALESCE(?, discount_cents) WHERE code = ?`);
-		const res = expectedRef
-			? stmt.run(String(paymentReference), discountCents != null ? Number(discountCents) : null, normalized, String(expectedRef))
-			: stmt.run(String(paymentReference), discountCents != null ? Number(discountCents) : null, normalized);
-		return res.changes > 0;
-	}
-
-	function releaseVoucherReservation(code, expectedRef) {
-		const normalized = String(code || '').trim().toUpperCase();
-		if (!normalized || !expectedRef) return false;
-		const res = db.prepare(`DELETE FROM redeemed_vouchers WHERE code = ? AND payment_reference = ?`).run(normalized, String(expectedRef));
-		return res.changes > 0;
-	}
-
 	function getJournalMode() {
 		const row = db.prepare('PRAGMA journal_mode').get();
 		return row ? String(row.journal_mode || '').toLowerCase() : null;
@@ -387,8 +346,6 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		getDeletionAuditSummary,
 		isVoucherRedeemed,
 		redeemVoucher,
-		finalizeVoucherPaymentRef,
-		releaseVoucherReservation,
 		getJournalMode,
 		syncLegacyJsonIfModified,
 		close,
