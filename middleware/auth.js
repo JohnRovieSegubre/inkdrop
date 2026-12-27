@@ -19,6 +19,7 @@ function isLoopbackAddress(addr) {
 }
 
 function requireAdminOrLocalhost(req, res, next) {
+	res.setHeader('Cache-Control', 'no-store');
 	const configuredKey = String(process.env.ADMIN_API_KEY || '').trim();
 	if (configuredKey) {
 		const authHeader = String(req.headers.authorization || '');

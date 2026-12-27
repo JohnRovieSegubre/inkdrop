@@ -321,6 +321,7 @@ const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT |
 const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60, PREVIEW_RATE_WINDOW_MS);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
+const adminLimiter = createRateLimiter(parseInt(process.env.ADMIN_RATE_LIMIT || '30', 10) || 30);
 
 // helper: read/write jobs via crash-safe SQLite WAL store (with legacy JSON migration)
 function readCodes() {
@@ -363,6 +364,7 @@ function cleanupExpiredJobs() {
 	previewLimiter.prune();
 	uploadLimiter.prune();
 	paymentLimiter.prune();
+	adminLimiter.prune();
 	const codes = readCodes();
 	const now = Date.now();
 	let changed = false;
@@ -544,6 +546,202 @@ function calculateAmountCents(params) {
 }
 
 // --- routes ---
+// Helper: safely cancel a single unprinted, unlocked requires_capture PaymentIntent by 6-char paymentReference
+async function voidPreAuthByRef(rawRef, { nowMs = Date.now(), stripeClient = stripe } = {}) {
+	const ref = String(rawRef || '').trim().toUpperCase();
+	if (!/^[A-Z0-9]{6}$/.test(ref)) {
+		return { status: 400, body: { error: 'Invalid payment reference.' } };
+	}
+	const codes = readCodes();
+	let matchedCode = null;
+	let matchedJob = null;
+	for (const [code, job] of Object.entries(codes)) {
+		if (!job) continue;
+		const jobRef = String(job.paymentReference || formatPaymentReference(job.paymentIntentId) || '').toUpperCase();
+		if (jobRef === ref) {
+			matchedCode = code;
+			matchedJob = job;
+			break;
+		}
+	}
+	if (!matchedCode || !matchedJob) {
+		return { status: 404, body: { error: 'No active job found for that payment reference.' } };
+	}
+	if (store.isPrintLocked(matchedCode)) {
+		return { status: 409, body: { error: 'Job is currently printing and cannot be voided.' } };
+	}
+	if (matchedJob.printed === true) {
+		return { status: 409, body: { error: 'Job has already printed. Issue post-capture refunds in the Stripe Dashboard.' } };
+	}
+	if (matchedJob.paid === true && !matchedJob.paymentAuthorized) {
+		return { status: 409, body: { error: 'Payment is already captured. Issue post-capture refunds in the Stripe Dashboard.' } };
+	}
+	if (!matchedJob.paymentAuthorized || !matchedJob.paymentIntentId) {
+		return { status: 400, body: { error: 'Job does not have an active uncaptured pre-authorization.' } };
+	}
+	const piId = String(matchedJob.paymentIntentId);
+	if (piId.startsWith('pi_mock_') || piId.startsWith('pi_voucher_')) {
+		return { status: 400, body: { error: 'Only live Stripe pre-authorizations can be voided.' } };
+	}
+	if (!stripeClient || !stripeClient.paymentIntents) {
+		return { status: 503, body: { error: 'Stripe client is not available.' } };
+	}
+
+	const pi = await stripeClient.paymentIntents.retrieve(piId);
+	if (!pi || pi.status !== 'requires_capture') {
+		return {
+			status: 409,
+			body: {
+				error: `PaymentIntent status is '${pi ? pi.status : 'unknown'}' (not requires_capture).`,
+				stripeStatus: pi ? pi.status : null,
+			},
+		};
+	}
+
+	await stripeClient.paymentIntents.cancel(piId);
+
+	let voucherReleased = false;
+	if (matchedJob.voucherCode && matchedJob.voucherReservationRef) {
+		voucherReleased = store.releaseVoucherReservation(matchedJob.voucherCode, matchedJob.voucherReservationRef);
+		matchedJob.voucherReservationRef = null;
+	}
+	const anchorTs = typeof matchedJob.paidAt === 'number' && matchedJob.paidAt > 0
+		? matchedJob.paidAt
+		: (typeof matchedJob.createdAt === 'number' ? matchedJob.createdAt : nowMs);
+	matchedJob.paymentAuthorized = false;
+	matchedJob.preauthVoidedAt = nowMs;
+	matchedJob.lastPaymentEvent = 'preauth_admin_voided';
+	store.upsertJob(matchedCode, matchedJob);
+
+	recordDeletionAudit('preauth_admin_voided', {
+		ageMinutes: Math.max(0, Math.round((nowMs - anchorTs) / 60000)),
+	});
+	recordPilotMetric({ outcome: 'preauth_voided' });
+
+	return {
+		status: 200,
+		body: {
+			voided: true,
+			paymentReference: ref,
+			voucherReleased,
+		},
+	};
+}
+
+// GET /admin -> pilot ops dashboard (zero-CDN static page; API calls enforce requireAdminOrLocalhost)
+app.get('/admin', (req, res) => {
+	res.setHeader('Cache-Control', 'no-store');
+	const adminHtmlPath = path.join(__dirname, 'public', 'admin.html');
+	if (!fs.existsSync(adminHtmlPath)) {
+		return res.status(503).json({ error: 'Admin UI asset not found.' });
+	}
+	return res.sendFile(adminHtmlPath);
+});
+
+// GET /admin/jobs -> zero-PII active jobs, recent receipts, and voucher redemption summary
+app.get('/admin/jobs', requireAdminOrLocalhost, (req, res) => {
+	const now = Date.now();
+	const codes = readCodes();
+	const activeJobs = Object.entries(codes)
+		.map(([code, job]) => {
+			if (!job) return null;
+			const paymentReference = job.paymentReference || formatPaymentReference(job.paymentIntentId) || null;
+			const jobRef = paymentReference
+				|| crypto.createHash('sha256').update(String(code)).digest('hex').slice(0, 8).toUpperCase();
+			const piId = String(job.paymentIntentId || '');
+			const isLocked = store.isPrintLocked(code, now);
+			const canVoidPreAuth = Boolean(
+				!job.printed
+				&& !job.paid
+				&& job.paymentAuthorized
+				&& piId
+				&& !piId.startsWith('pi_mock_')
+				&& !piId.startsWith('pi_voucher_')
+				&& !isLocked
+				&& !job.preauthVoidedAt
+			);
+			const opts = job.printOptions || job.preferredOptions || {};
+			const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
+			return {
+				jobRef,
+				paymentReference,
+				numPages: Number(job.numPages) || 1,
+				copies: Number(opts.copies) || 1,
+				isColor: Boolean(opts.isColor),
+				paperSize: opts.paperSize === 'legal' ? 'legal' : 'letter',
+				isDuplex: Boolean(opts.isDuplex),
+				createdAt,
+				ageMinutes: createdAt > 0 ? Math.max(0, Math.round((now - createdAt) / 60000)) : 0,
+				paid: Boolean(job.paid),
+				paymentAuthorized: Boolean(job.paymentAuthorized),
+				printed: Boolean(job.printed),
+				locked: isLocked,
+				expiredUnprinted: Boolean(job.expiredUnprinted),
+				preauthVoidedAt: job.preauthVoidedAt || null,
+				lastPaymentEvent: job.lastPaymentEvent || null,
+				voucherCode: job.voucherCode || null,
+				amountBreakdown: job.amountBreakdown || null,
+				canVoidPreAuth,
+			};
+		})
+		.filter(Boolean)
+		.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+	const allReceipts = readJsonLines(RECEIPTS_FILE);
+	const recentReceipts = allReceipts.slice(-25).reverse();
+
+	const configuredVouchers = getConfiguredVouchers();
+	const redeemed = store.listRedeemedVouchers();
+	const totalDiscountCents = redeemed.reduce((sum, r) => sum + (Number(r.discountCents) || 0), 0);
+
+	return res.json({
+		ts: new Date(now).toISOString(),
+		activeJobs,
+		recentReceipts,
+		vouchers: {
+			configuredCount: configuredVouchers.size,
+			redeemedCount: redeemed.length,
+			totalDiscountCents,
+			redeemed,
+		},
+	});
+});
+
+// POST /admin/jobs/:ref/void -> cancel an unprinted, unlocked requires_capture pre-auth
+app.post('/admin/jobs/:ref/void', requireAdminOrLocalhost, async (req, res) => {
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (adminLimiter.isLimited(clientIp)) {
+		return res.status(429).json({ error: 'Too many admin requests. Please wait a few minutes and try again.' });
+	}
+	adminLimiter.record(clientIp);
+	try {
+		const result = await voidPreAuthByRef(req.params.ref);
+		return res.status(result.status).json(result.body);
+	} catch (err) {
+		console.error('Admin pre-auth void failed:', err.message);
+		return res.status(502).json({ error: 'Failed to void pre-authorization via Stripe.' });
+	}
+});
+
+// POST /admin/sweep-preauths -> manually trigger stuck pre-auth sweep
+app.post('/admin/sweep-preauths', requireAdminOrLocalhost, async (req, res) => {
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (adminLimiter.isLimited(clientIp)) {
+		return res.status(429).json({ error: 'Too many admin requests. Please wait a few minutes and try again.' });
+	}
+	adminLimiter.record(clientIp);
+	if (MOCK_PAYMENTS || !hasRealStripeSecretKey()) {
+		return res.json({ voided: 0, skipped: true, reason: 'MOCK_PAYMENTS is enabled or live Stripe key is not configured.' });
+	}
+	try {
+		const result = await sweepStuckPreAuths();
+		return res.json({ voided: result.voided, skipped: false });
+	} catch (err) {
+		console.error('Admin pre-auth sweep failed:', err.message);
+		return res.status(502).json({ error: 'Pre-auth sweep failed.' });
+	}
+});
+
 // GET /health -> lightweight uptime check
 app.get('/health', (req, res) => {
 	res.json({ ok: true, mockPayments: MOCK_PAYMENTS, printerMode: getPrinterConfig().mode, uptimeSec: Math.round(process.uptime()) });
@@ -1605,6 +1803,7 @@ module.exports = {
 	hasHeifMagicBytes,
 	cleanupExpiredJobs,
 	sweepStuckPreAuths,
+	voidPreAuthByRef,
 	recordReceipt,
 	findReceiptByRef,
 	convertImageToPdf,

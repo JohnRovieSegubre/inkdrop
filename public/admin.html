@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>InkDrop — Admin Ops Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="theme-light admin-body">
+  <main class="admin-shell stack-lg">
+    <header class="card admin-header">
+      <div class="row-between admin-header-row">
+        <div>
+          <h1 class="brand-title">InkDrop</h1>
+          <p class="brand-subtitle">Pilot Ops Dashboard</p>
+        </div>
+        <div class="admin-header-actions">
+          <span id="lastUpdated" class="hint">Not loaded yet</span>
+          <button id="refreshBtn" type="button" class="btn btn-secondary btn-compact">Refresh</button>
+          <button id="sweepBtn" type="button" class="btn btn-soft btn-compact">Sweep Stuck Pre-Auths</button>
+          <button id="lockBtn" type="button" class="btn btn-link" hidden>Lock / Clear Key</button>
+        </div>
+      </div>
+      <div id="statusNotice" class="admin-notice" role="status" aria-live="polite" hidden></div>
+    </header>
+
+    <!-- Auth Unlock Panel (shown only on 401/403) -->
+    <section id="authCard" class="card admin-auth-card stack-md" hidden>
+      <div>
+        <h2 class="section-title">Admin Key Required</h2>
+        <p id="authReason" class="body-sm" style="margin-top: 0.25rem;">
+          Enter your <code>ADMIN_API_KEY</code> to unlock the pilot ops dashboard. The key is kept in <strong>sessionStorage</strong> for this browser tab only.
+        </p>
+      </div>
+      <form id="authForm" class="admin-auth-form">
+        <input
+          id="adminKeyInput"
+          type="password"
+          class="preview-input"
+          placeholder="Paste ADMIN_API_KEY"
+          autocomplete="off"
+          required
+        >
+        <button type="submit" class="btn btn-primary btn-compact">Unlock</button>
+      </form>
+      <p id="authError" class="message message-error" role="alert" hidden></p>
+    </section>
+
+    <!-- Dashboard Content -->
+    <div id="dashboardContent" class="stack-lg" hidden>
+      <!-- Printer Health & Alerts (30s polling) -->
+      <section class="card stack-md" aria-labelledby="healthHeading">
+        <div class="row-between admin-section-head">
+          <div class="row-center">
+            <h2 id="healthHeading" class="section-title">Printer Health &amp; Alerts</h2>
+            <span id="telemetryPill" class="status-pill status-warn">
+              <span class="status-dot"></span>Checking…
+            </span>
+          </div>
+          <span class="hint">Auto-polls every 30s</span>
+        </div>
+
+        <div id="alertsList" class="stack-sm"></div>
+
+        <div class="admin-kpi-grid admin-kpi-grid-sm">
+          <div class="admin-stat-box">
+            <span class="hint">Printer Mode</span>
+            <strong id="telMode">—</strong>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Ready State</span>
+            <strong id="telReady">—</strong>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Disk Free</span>
+            <strong id="telDisk">—</strong>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Server Uptime</span>
+            <strong id="telUptime">—</strong>
+          </div>
+        </div>
+
+        <div id="markersWrap" class="stack-sm" hidden>
+          <p class="label">Supply / Marker Levels</p>
+          <div id="markersList" class="admin-markers-grid"></div>
+        </div>
+
+        <p id="printerReasons" class="hint" hidden></p>
+      </section>
+
+      <!-- Revenue, GST & CRA CA$30,000 Tracker -->
+      <section class="card stack-md" aria-labelledby="revenueHeading">
+        <div class="row-between admin-section-head">
+          <h2 id="revenueHeading" class="section-title">Revenue, GST &amp; CRA Tracker</h2>
+          <span id="mockExcludedNote" class="hint"></span>
+        </div>
+
+        <div class="admin-kpi-grid">
+          <div class="admin-stat-box">
+            <span class="hint">Completed Jobs</span>
+            <strong id="kpiCompleted">0</strong>
+            <span id="kpiJobMeta" class="hint">0 failed · 0 voided</span>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Pages Printed</span>
+            <strong id="kpiPages">0</strong>
+            <span id="kpiShares" class="hint">0% color · 0% duplex</span>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Gross Subtotal</span>
+            <strong id="kpiSubtotal">CA$0.00</strong>
+            <span id="kpiConv" class="hint">0% upload→paid</span>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Tax Collected</span>
+            <strong id="kpiTax">CA$0.00</strong>
+            <span id="kpiGross" class="hint">Gross CA$0.00</span>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Avg Ticket</span>
+            <strong id="kpiAvgTicket">CA$0.00</strong>
+            <span class="hint">Per completed job</span>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Est. Net Contribution</span>
+            <strong id="kpiNet">CA$0.00</strong>
+            <span id="kpiCostMeta" class="hint">After Stripe + COGS est.</span>
+          </div>
+        </div>
+
+        <div class="admin-cra-box stack-sm">
+          <div class="row-between admin-section-head">
+            <span class="label" style="margin: 0;">CRA CA$30,000 Rolling 4-Quarter Threshold</span>
+            <strong id="craPctLabel">0.00%</strong>
+          </div>
+          <div class="admin-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="craProgressBar">
+            <div id="craProgressFill" class="admin-progress-fill" style="width: 0%;"></div>
+          </div>
+          <div class="row-between admin-section-head">
+            <span id="craRevenueText" class="body-sm">CA$0.00 / CA$30,000.00</span>
+            <span id="craStatusBadge" class="status-pill status-ok">Below Threshold</span>
+          </div>
+          <p id="craActionNote" class="hint"></p>
+        </div>
+
+        <p id="marginReconNote" class="hint"></p>
+      </section>
+
+      <!-- Promo Vouchers Summary -->
+      <section class="card stack-md" aria-labelledby="voucherHeading">
+        <div class="row-between admin-section-head">
+          <h2 id="voucherHeading" class="section-title">Promo Vouchers</h2>
+          <span id="voucherSummary" class="hint">0 configured · 0 redeemed</span>
+        </div>
+        <div class="admin-kpi-grid admin-kpi-grid-sm">
+          <div class="admin-stat-box">
+            <span class="hint">Configured Codes</span>
+            <strong id="vchConfigured">0</strong>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Redeemed Codes</span>
+            <strong id="vchRedeemed">0</strong>
+          </div>
+          <div class="admin-stat-box">
+            <span class="hint">Total Discounts</span>
+            <strong id="vchDiscount">CA$0.00</strong>
+          </div>
+        </div>
+        <div id="vouchersTableWrap" class="admin-table-wrap"></div>
+      </section>
+
+      <!-- Active Jobs Table -->
+      <section class="card stack-md" aria-labelledby="activeJobsHeading">
+        <div class="row-between admin-section-head">
+          <h2 id="activeJobsHeading" class="section-title">Active Jobs</h2>
+          <span id="activeJobsCount" class="hint">0 active</span>
+        </div>
+        <p class="mock-banner">
+          Voiding here cancels only unprinted, unlocked live Stripe pre-authorizations (<code>requires_capture</code>) and releases any reserved promo voucher. Post-capture refunds are handled in the <strong>Stripe Dashboard</strong>.
+        </p>
+        <div id="activeJobsTableWrap" class="admin-table-wrap"></div>
+      </section>
+
+      <!-- Recent Receipts (Last 25) -->
+      <section class="card stack-md" aria-labelledby="receiptsHeading">
+        <div class="row-between admin-section-head">
+          <h2 id="receiptsHeading" class="section-title">Recent Receipts (Last 25)</h2>
+          <span class="hint">Zero-PII audit log</span>
+        </div>
+        <div id="receiptsTableWrap" class="admin-table-wrap"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var KEY_STORAGE = 'inkdrop_admin_api_key';
+      var POLL_MS = 30000;
+      var pollTimer = null;
+      var currencyCode = 'cad';
+
+      var el = {
+        lastUpdated: document.getElementById('lastUpdated'),
+        refreshBtn: document.getElementById('refreshBtn'),
+        sweepBtn: document.getElementById('sweepBtn'),
+        lockBtn: document.getElementById('lockBtn'),
+        statusNotice: document.getElementById('statusNotice'),
+        authCard: document.getElementById('authCard'),
+        authReason: document.getElementById('authReason'),
+        authForm: document.getElementById('authForm'),
+        adminKeyInput: document.getElementById('adminKeyInput'),
+        authError: document.getElementById('authError'),
+        dashboardContent: document.getElementById('dashboardContent'),
+        telemetryPill: document.getElementById('telemetryPill'),
+        alertsList: document.getElementById('alertsList'),
+        telMode: document.getElementById('telMode'),
+        telReady: document.getElementById('telReady'),
+        telDisk: document.getElementById('telDisk'),
+        telUptime: document.getElementById('telUptime'),
+        markersWrap: document.getElementById('markersWrap'),
+        markersList: document.getElementById('markersList'),
+        printerReasons: document.getElementById('printerReasons'),
+        mockExcludedNote: document.getElementById('mockExcludedNote'),
+        kpiCompleted: document.getElementById('kpiCompleted'),
+        kpiJobMeta: document.getElementById('kpiJobMeta'),
+        kpiPages: document.getElementById('kpiPages'),
+        kpiShares: document.getElementById('kpiShares'),
+        kpiSubtotal: document.getElementById('kpiSubtotal'),
+        kpiConv: document.getElementById('kpiConv'),
+        kpiTax: document.getElementById('kpiTax'),
+        kpiGross: document.getElementById('kpiGross'),
+        kpiAvgTicket: document.getElementById('kpiAvgTicket'),
+        kpiNet: document.getElementById('kpiNet'),
+        kpiCostMeta: document.getElementById('kpiCostMeta'),
+        craPctLabel: document.getElementById('craPctLabel'),
+        craProgressBar: document.getElementById('craProgressBar'),
+        craProgressFill: document.getElementById('craProgressFill'),
+        craRevenueText: document.getElementById('craRevenueText'),
+        craStatusBadge: document.getElementById('craStatusBadge'),
+        craActionNote: document.getElementById('craActionNote'),
+        marginReconNote: document.getElementById('marginReconNote'),
+        voucherSummary: document.getElementById('voucherSummary'),
+        vchConfigured: document.getElementById('vchConfigured'),
+        vchRedeemed: document.getElementById('vchRedeemed'),
+        vchDiscount: document.getElementById('vchDiscount'),
+        vouchersTableWrap: document.getElementById('vouchersTableWrap'),
+        activeJobsCount: document.getElementById('activeJobsCount'),
+        activeJobsTableWrap: document.getElementById('activeJobsTableWrap'),
+        receiptsTableWrap: document.getElementById('receiptsTableWrap'),
+      };
+
+      function getStoredKey() {
+        try {
+          return sessionStorage.getItem(KEY_STORAGE) || '';
+        } catch (_) {
+          return '';
+        }
+      }
+
+      function setStoredKey(key) {
+        try {
+          if (key) sessionStorage.setItem(KEY_STORAGE, key);
+          else sessionStorage.removeItem(KEY_STORAGE);
+        } catch (_) {}
+        el.lockBtn.hidden = !key;
+      }
+
+      function esc(val) {
+        return String(val == null ? '' : val)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function formatMoney(cents, cur) {
+        var code = String(cur || currencyCode || 'cad').toUpperCase();
+        var prefix = code === 'CAD' ? 'CA$' : (code === 'USD' ? '$' : code + ' ');
+        var n = (Number(cents) || 0) / 100;
+        var sign = n < 0 ? '-' : '';
+        return sign + prefix + Math.abs(n).toFixed(2);
+      }
+
+      function formatUptime(sec) {
+        var s = Math.max(0, Math.round(Number(sec) || 0));
+        var d = Math.floor(s / 86400);
+        var h = Math.floor((s % 86400) / 3600);
+        var m = Math.floor((s % 3600) / 60);
+        if (d > 0) return d + 'd ' + h + 'h';
+        if (h > 0) return h + 'h ' + m + 'm';
+        return m + 'm ' + (s % 60) + 's';
+      }
+
+      function formatTimestamp(ts) {
+        if (!ts) return '—';
+        var d = new Date(ts);
+        if (Number.isNaN(d.getTime())) return '—';
+        return d.toLocaleString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+      }
+
+      function showNotice(text, tone) {
+        if (!text) {
+          el.statusNotice.hidden = true;
+          el.statusNotice.textContent = '';
+          return;
+        }
+        el.statusNotice.className = 'admin-notice admin-notice-' + (tone || 'info');
+        el.statusNotice.textContent = text;
+        el.statusNotice.hidden = false;
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function startPolling() {
+        stopPolling();
+        pollTimer = setInterval(function () {
+          refreshTelemetryOnly();
+        }, POLL_MS);
+      }
+
+      function showAuthPrompt(message) {
+        stopPolling();
+        el.dashboardContent.hidden = true;
+        el.authCard.hidden = false;
+        el.lockBtn.hidden = !getStoredKey();
+        if (message) {
+          el.authError.textContent = message;
+          el.authError.hidden = false;
+        } else {
+          el.authError.hidden = true;
+          el.authError.textContent = '';
+        }
+      }
+
+      function buildAuthHeaders(extra) {
+        var headers = Object.assign({}, extra || {});
+        var key = getStoredKey();
+        if (key) {
+          headers.Authorization = 'Bearer ' + key;
+        }
+        return headers;
+      }
+
+      async function adminFetch(url, options) {
+        var opts = Object.assign({ cache: 'no-store' }, options || {});
+        opts.headers = buildAuthHeaders(opts.headers);
+        return fetch(url, opts);
+      }
+
+      function renderTelemetry(data) {
+        var isOk = data && data.status === 'ok';
+        el.telemetryPill.className = 'status-pill ' + (isOk ? 'status-ok' : 'status-err');
+        el.telemetryPill.innerHTML = '<span class="status-dot"></span>' + (isOk ? 'Healthy' : 'Degraded');
+
+        var printer = (data && data.printer) || {};
+        el.telMode.textContent = String(printer.mode || 'unknown').toUpperCase();
+        el.telReady.textContent = printer.ready ? 'Ready' : 'Not Ready';
+        var diskPct = data && data.disk && typeof data.disk.freePct === 'number'
+          ? data.disk.freePct.toFixed(1) + '%'
+          : 'N/A';
+        el.telDisk.textContent = diskPct;
+        el.telUptime.textContent = formatUptime(data && data.uptimeSec);
+
+        var alerts = Array.isArray(data && data.alerts) ? data.alerts : [];
+        if (alerts.length === 0) {
+          el.alertsList.innerHTML = '<div class="admin-alert admin-alert-ok">No active printer or system alerts.</div>';
+        } else {
+          el.alertsList.innerHTML = alerts.map(function (a) {
+            var sev = a.severity === 'critical' ? 'critical' : 'warning';
+            return '<div class="admin-alert admin-alert-' + sev + '">'
+              + '<strong>' + esc(String(a.code || 'alert').replace(/_/g, ' ').toUpperCase()) + ':</strong> '
+              + esc(a.message || '')
+              + '</div>';
+          }).join('');
+        }
+
+        var markers = Array.isArray(printer.markers) ? printer.markers : [];
+        if (markers.length > 0) {
+          el.markersWrap.hidden = false;
+          el.markersList.innerHTML = markers.map(function (m) {
+            var rawLevel = typeof m.level === 'number' ? m.level : null;
+            var pct = rawLevel !== null && rawLevel >= 0 ? Math.min(100, Math.max(0, rawLevel)) : null;
+            var barClass = pct === null ? '' : (pct <= 5 ? 'is-critical' : (pct <= 15 ? 'is-warning' : 'is-ok'));
+            return '<div class="admin-marker-item">'
+              + '<div class="row-between"><span class="body-sm font-semibold">' + esc(m.name || 'Supply') + '</span>'
+              + '<span class="hint">' + (pct === null ? 'Unknown' : pct + '%') + '</span></div>'
+              + '<div class="admin-progress-track admin-progress-sm">'
+              + '<div class="admin-progress-fill ' + barClass + '" style="width: ' + (pct === null ? 0 : pct) + '%;"></div>'
+              + '</div></div>';
+          }).join('');
+        } else {
+          el.markersWrap.hidden = true;
+          el.markersList.innerHTML = '';
+        }
+
+        var reasons = []
+          .concat(Array.isArray(printer.fatalReasons) ? printer.fatalReasons : [])
+          .concat(Array.isArray(printer.reasons) ? printer.reasons : []);
+        var uniqueReasons = reasons.filter(function (v, idx, arr) { return v && arr.indexOf(v) === idx; });
+        if (uniqueReasons.length > 0) {
+          el.printerReasons.hidden = false;
+          el.printerReasons.textContent = 'Printer reasons: ' + uniqueReasons.join(', ');
+        } else {
+          el.printerReasons.hidden = true;
+          el.printerReasons.textContent = '';
+        }
+      }
+
+      function renderMetrics(m) {
+        if (!m) return;
+        currencyCode = String(m.currency || 'cad').toLowerCase();
+        var completed = Number(m.completedJobs) || 0;
+        var failed = Number(m.failedJobs) || 0;
+        var voided = Number(m.preauthVoidedCount) || 0;
+        var mockExcluded = Number(m.mockJobsExcluded) || 0;
+        var colorPct = ((Number(m.colorShare) || 0) * 100).toFixed(0);
+        var duplexPct = ((Number(m.duplexShare) || 0) * 100).toFixed(0);
+        var convPct = ((Number(m.uploadToPaidConversionRate) || 0) * 100).toFixed(1);
+
+        el.kpiCompleted.textContent = String(completed);
+        el.kpiJobMeta.textContent = failed + ' failed · ' + voided + ' voided';
+        el.kpiPages.textContent = String(Number(m.totalPagesPrinted) || 0);
+        el.kpiShares.textContent = colorPct + '% color · ' + duplexPct + '% duplex';
+        el.kpiSubtotal.textContent = formatMoney(m.grossSubtotalCents);
+        el.kpiConv.textContent = convPct + '% upload→paid (' + (Number(m.uploadedJobs) || 0) + ' uploads)';
+        el.kpiTax.textContent = formatMoney(m.totalTaxCents);
+        el.kpiGross.textContent = 'Gross ' + formatMoney(m.grossTotalCents);
+        el.kpiAvgTicket.textContent = formatMoney(m.avgTicketCents);
+
+        var margin = m.marginEstimate || {};
+        el.kpiNet.textContent = formatMoney(margin.estimatedNetContributionCents);
+        el.kpiCostMeta.textContent = 'Stripe ' + formatMoney(margin.estimatedStripeFeeCents)
+          + ' · COGS ' + formatMoney(margin.estimatedConsumablesCents);
+        el.marginReconNote.textContent = margin.reconciliationNote || '';
+
+        el.mockExcludedNote.textContent = mockExcluded > 0
+          ? mockExcluded + ' mock job(s) excluded from totals'
+          : 'Live jobs only';
+
+        var cra = m.craTracker || {};
+        var pct = Math.max(0, Number(cra.thresholdPct) || 0);
+        var clampedPct = Math.min(100, pct);
+        el.craPctLabel.textContent = pct.toFixed(2) + '%';
+        el.craProgressBar.setAttribute('aria-valuenow', String(clampedPct.toFixed(1)));
+        el.craProgressFill.style.width = clampedPct + '%';
+        el.craProgressFill.className = 'admin-progress-fill '
+          + (cra.thresholdExceeded ? 'is-critical' : (cra.warning80Pct ? 'is-warning' : 'is-ok'));
+        el.craRevenueText.textContent = formatMoney(cra.rolling4QGrossRevenueCents)
+          + ' / ' + formatMoney(cra.thresholdCents || 3000000);
+        el.craStatusBadge.className = 'status-pill '
+          + (cra.thresholdExceeded ? 'status-err' : (cra.warning80Pct ? 'status-warn' : 'status-ok'));
+        el.craStatusBadge.textContent = cra.thresholdExceeded
+          ? 'Threshold Exceeded'
+          : (cra.warning80Pct ? 'Approaching 80%' : 'Below Threshold');
+        el.craActionNote.textContent = cra.actionNote || '';
+      }
+
+      function renderVouchers(vouchers) {
+        var v = vouchers || {};
+        var configured = Number(v.configuredCount) || 0;
+        var redeemedCount = Number(v.redeemedCount) || 0;
+        el.voucherSummary.textContent = configured + ' configured · ' + redeemedCount + ' redeemed';
+        el.vchConfigured.textContent = String(configured);
+        el.vchRedeemed.textContent = String(redeemedCount);
+        el.vchDiscount.textContent = formatMoney(v.totalDiscountCents);
+
+        var rows = Array.isArray(v.redeemed) ? v.redeemed : [];
+        if (rows.length === 0) {
+          el.vouchersTableWrap.innerHTML = '<p class="body-sm">No promo vouchers redeemed yet.</p>';
+          return;
+        }
+        el.vouchersTableWrap.innerHTML = '<table class="admin-table">'
+          + '<thead><tr><th>Code</th><th>Discount</th><th>Reference</th><th>Redeemed</th></tr></thead><tbody>'
+          + rows.slice(0, 15).map(function (r) {
+            return '<tr>'
+              + '<td><code>' + esc(r.code) + '</code></td>'
+              + '<td>' + esc(formatMoney(r.discountCents)) + '</td>'
+              + '<td><code>' + esc(r.paymentReference || '—') + '</code></td>'
+              + '<td>' + esc(formatTimestamp(r.redeemedAt)) + '</td>'
+              + '</tr>';
+          }).join('')
+          + '</tbody></table>';
+      }
+
+      function jobStatusBadge(job) {
+        if (job.locked) return '<span class="status-pill status-warn">Printing</span>';
+        if (job.printed) return '<span class="status-pill status-ok">Printed</span>';
+        if (job.preauthVoidedAt) return '<span class="status-pill status-err">Voided</span>';
+        if (job.paid) return '<span class="status-pill status-ok">Paid</span>';
+        if (job.paymentAuthorized) return '<span class="status-pill status-warn">Pre-Auth Hold</span>';
+        if (job.expiredUnprinted) return '<span class="status-pill status-err">Expired</span>';
+        return '<span class="status-pill status-muted">Awaiting Pay</span>';
+      }
+
+      function renderActiveJobs(jobs) {
+        var list = Array.isArray(jobs) ? jobs : [];
+        el.activeJobsCount.textContent = list.length + ' active';
+        if (list.length === 0) {
+          el.activeJobsTableWrap.innerHTML = '<p class="body-sm">No active jobs in queue.</p>';
+          return;
+        }
+        el.activeJobsTableWrap.innerHTML = '<table class="admin-table">'
+          + '<thead><tr>'
+          + '<th>Ref</th><th>Status</th><th>Spec</th><th>Amount</th><th>Voucher</th><th>Age</th><th>Action</th>'
+          + '</tr></thead><tbody>'
+          + list.map(function (job) {
+            var ref = job.paymentReference || job.jobRef || '—';
+            var spec = (Number(job.numPages) || 1) + 'p × ' + (Number(job.copies) || 1)
+              + ' · ' + (job.isColor ? 'Color' : 'B&W')
+              + ' · ' + (job.paperSize === 'legal' ? 'Legal' : 'Letter')
+              + (job.isDuplex ? ' · Duplex' : '');
+            var ab = job.amountBreakdown;
+            var amountText = ab ? formatMoney(ab.totalCents) : '—';
+            var voucherText = job.voucherCode
+              ? '<code>' + esc(job.voucherCode) + '</code>'
+                + (ab && ab.discountCents ? ' (-' + esc(formatMoney(ab.discountCents)) + ')' : '')
+              : '—';
+            var actionHtml = job.canVoidPreAuth && job.paymentReference
+              ? '<button type="button" class="btn btn-danger-outline btn-compact void-job-btn" data-ref="' + esc(job.paymentReference) + '">Void Pre-Auth</button>'
+              : '<button type="button" class="btn btn-secondary btn-compact" disabled title="Only unprinted, unlocked live requires_capture holds can be voided.">Void Pre-Auth</button>';
+            return '<tr>'
+              + '<td><code>' + esc(ref) + '</code></td>'
+              + '<td>' + jobStatusBadge(job) + '</td>'
+              + '<td>' + esc(spec) + '</td>'
+              + '<td>' + esc(amountText) + '</td>'
+              + '<td>' + voucherText + '</td>'
+              + '<td>' + esc((Number(job.ageMinutes) || 0) + 'm') + '</td>'
+              + '<td>' + actionHtml + '</td>'
+              + '</tr>';
+          }).join('')
+          + '</tbody></table>';
+
+        var btns = el.activeJobsTableWrap.querySelectorAll('.void-job-btn');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener('click', handleVoidClick);
+        }
+      }
+
+      function renderReceipts(receipts) {
+        var list = Array.isArray(receipts) ? receipts : [];
+        if (list.length === 0) {
+          el.receiptsTableWrap.innerHTML = '<p class="body-sm">No receipts recorded yet.</p>';
+          return;
+        }
+        el.receiptsTableWrap.innerHTML = '<table class="admin-table">'
+          + '<thead><tr>'
+          + '<th>Ref</th><th>When</th><th>Spec</th><th>Subtotal</th><th>Discount</th><th>Tax</th><th>Total</th><th>Link</th>'
+          + '</tr></thead><tbody>'
+          + list.map(function (r) {
+            var cur = r.currency || currencyCode;
+            var spec = (Number(r.numPages) || 1) + 'p × ' + (Number(r.copies) || 1)
+              + ' · ' + (r.isColor ? 'Color' : 'B&W')
+              + ' · ' + (r.paperSize === 'legal' ? 'Legal' : 'Letter')
+              + (r.isDuplex ? ' · Duplex' : '');
+            var disc = (Number(r.discountCents) || 0) + (Number(r.remainderWaivedCents) || 0);
+            var discText = disc > 0
+              ? '-' + formatMoney(disc, cur) + (r.voucherCode ? ' (' + r.voucherCode + ')' : '')
+              : '—';
+            var href = '/receipt/' + encodeURIComponent(String(r.ref || ''));
+            return '<tr>'
+              + '<td><code>' + esc(r.ref || '—') + '</code></td>'
+              + '<td>' + esc(formatTimestamp(r.ts)) + '</td>'
+              + '<td>' + esc(spec) + '</td>'
+              + '<td>' + esc(formatMoney(r.rawSubtotalCents != null ? r.rawSubtotalCents : r.subtotalCents, cur)) + '</td>'
+              + '<td class="' + (disc > 0 ? 'receipt-discount' : '') + '">' + esc(discText) + '</td>'
+              + '<td>' + esc(formatMoney(r.taxCents, cur)) + '</td>'
+              + '<td><strong>' + esc(formatMoney(r.totalCents, cur)) + '</strong></td>'
+              + '<td><a class="placard-link" href="' + esc(href) + '" target="_blank" rel="noopener">View</a></td>'
+              + '</tr>';
+          }).join('')
+          + '</tbody></table>';
+      }
+
+      async function handleVoidClick(ev) {
+        var btn = ev.currentTarget;
+        var ref = btn.getAttribute('data-ref');
+        if (!ref) return;
+        var confirmed = window.confirm(
+          'Cancel uncaptured Stripe pre-authorization for ' + ref + '?\n\n'
+          + 'This releases the customer hold and frees any reserved promo voucher. It cannot be undone.'
+        );
+        if (!confirmed) return;
+
+        btn.disabled = true;
+        btn.textContent = 'Voiding…';
+        try {
+          var res = await adminFetch('/admin/jobs/' + encodeURIComponent(ref) + '/void', {
+            method: 'POST',
+          });
+          var body = await res.json().catch(function () { return {}; });
+          if (res.status === 401 || res.status === 403) {
+            showAuthPrompt(body.error || 'Admin API key required.');
+            return;
+          }
+          if (!res.ok) {
+            showNotice('Void failed for ' + ref + ': ' + (body.error || 'HTTP ' + res.status), 'error');
+            await loadAll();
+            return;
+          }
+          showNotice(
+            'Voided pre-auth ' + ref + (body.voucherReleased ? ' and released reserved voucher.' : '.'),
+            'success'
+          );
+          await loadAll();
+        } catch (err) {
+          showNotice('Network error while voiding ' + ref + ': ' + err.message, 'error');
+          btn.disabled = false;
+          btn.textContent = 'Void Pre-Auth';
+        }
+      }
+
+      async function handleSweep() {
+        var confirmed = window.confirm(
+          'Run stuck pre-authorization sweep now?\n\n'
+          + 'This cancels stale unprinted, unlocked requires_capture holds past the retention threshold.'
+        );
+        if (!confirmed) return;
+
+        el.sweepBtn.disabled = true;
+        el.sweepBtn.textContent = 'Sweeping…';
+        try {
+          var res = await adminFetch('/admin/sweep-preauths', { method: 'POST' });
+          var body = await res.json().catch(function () { return {}; });
+          if (res.status === 401 || res.status === 403) {
+            showAuthPrompt(body.error || 'Admin API key required.');
+            return;
+          }
+          if (!res.ok) {
+            showNotice('Sweep failed: ' + (body.error || 'HTTP ' + res.status), 'error');
+            return;
+          }
+          if (body.skipped) {
+            showNotice('Sweep skipped: ' + (body.reason || 'live Stripe not active.'), 'info');
+          } else {
+            showNotice('Sweep complete: voided ' + (Number(body.voided) || 0) + ' stuck pre-auth hold(s).', 'success');
+          }
+          await loadAll();
+        } catch (err) {
+          showNotice('Network error during pre-auth sweep: ' + err.message, 'error');
+        } finally {
+          el.sweepBtn.disabled = false;
+          el.sweepBtn.textContent = 'Sweep Stuck Pre-Auths';
+        }
+      }
+
+      async function refreshTelemetryOnly() {
+        try {
+          var res = await adminFetch('/telemetry');
+          if (res.status === 401 || res.status === 403) {
+            showAuthPrompt('Session locked or Admin API key rejected.');
+            return;
+          }
+          // Note: /telemetry intentionally returns HTTP 503 when status === "degraded"
+          var data = await res.json().catch(function () { return null; });
+          if (data) {
+            renderTelemetry(data);
+            el.lastUpdated.textContent = 'Updated ' + new Date().toLocaleTimeString();
+          }
+        } catch (_) {}
+      }
+
+      async function loadAll() {
+        el.refreshBtn.disabled = true;
+        try {
+          var results = await Promise.all([
+            adminFetch('/admin/jobs'),
+            adminFetch('/metrics/pilot'),
+            adminFetch('/telemetry'),
+          ]);
+
+          var jobsRes = results[0];
+          var metricsRes = results[1];
+          var telRes = results[2];
+
+          if (
+            jobsRes.status === 401 || jobsRes.status === 403
+            || metricsRes.status === 401 || metricsRes.status === 403
+            || telRes.status === 401 || telRes.status === 403
+          ) {
+            var authBody = await jobsRes.json().catch(function () { return {}; });
+            var hasKey = Boolean(getStoredKey());
+            showAuthPrompt(hasKey ? (authBody.error || 'Invalid Admin API key.') : '');
+            return;
+          }
+
+          var jobsData = await jobsRes.json().catch(function () { return null; });
+          var metricsData = await metricsRes.json().catch(function () { return null; });
+          var telData = await telRes.json().catch(function () { return null; });
+
+          el.authCard.hidden = true;
+          el.dashboardContent.hidden = false;
+          el.lockBtn.hidden = !getStoredKey();
+
+          if (metricsData) renderMetrics(metricsData);
+          if (telData) renderTelemetry(telData);
+          if (jobsData) {
+            renderVouchers(jobsData.vouchers);
+            renderActiveJobs(jobsData.activeJobs);
+            renderReceipts(jobsData.recentReceipts);
+          }
+
+          el.lastUpdated.textContent = 'Updated ' + new Date().toLocaleTimeString();
+          startPolling();
+        } catch (err) {
+          showNotice('Could not reach InkDrop server: ' + err.message, 'error');
+        } finally {
+          el.refreshBtn.disabled = false;
+        }
+      }
+
+      el.authForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var key = String(el.adminKeyInput.value || '').trim();
+        if (!key) return;
+        setStoredKey(key);
+        el.adminKeyInput.value = '';
+        el.authError.hidden = true;
+        loadAll();
+      });
+
+      el.lockBtn.addEventListener('click', function () {
+        setStoredKey('');
+        showNotice('', 'info');
+        showAuthPrompt('Key cleared from sessionStorage.');
+      });
+
+      el.refreshBtn.addEventListener('click', loadAll);
+      el.sweepBtn.addEventListener('click', handleSweep);
+
+      loadAll();
+    })();
+  </script>
+</body>
+</html>

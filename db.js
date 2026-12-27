@@ -36,6 +36,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			print_options_json TEXT,
 			amount_breakdown_json TEXT,
 			voucher_code TEXT,
+			voucher_reservation_ref TEXT,
 			preview_token TEXT,
 			tier1_edits_json TEXT,
 			preferred_options_json TEXT
@@ -69,6 +70,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preview_token TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT'); } catch (_) {}
+	try { db.exec('ALTER TABLE jobs ADD COLUMN voucher_reservation_ref TEXT'); } catch (_) {}
 
 	function rowToJob(row) {
 		if (!row) return null;
@@ -96,6 +98,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			try { job.amountBreakdown = JSON.parse(row.amount_breakdown_json); } catch (_) {}
 		}
 		if (row.voucher_code) job.voucherCode = row.voucher_code;
+		if (row.voucher_reservation_ref) job.voucherReservationRef = row.voucher_reservation_ref;
 		if (row.preview_token) job.previewToken = row.preview_token;
 		if (row.tier1_edits_json) {
 			try { job.tier1Edits = JSON.parse(row.tier1_edits_json); } catch (_) {}
@@ -112,13 +115,13 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			paid, payment_authorized, printed, paid_at, payment_intent_id,
 			payment_reference, pi_attempt, expired_unprinted, preauth_voided_at,
 			last_payment_event, print_options_json, amount_breakdown_json, voucher_code,
-			preview_token, tier1_edits_json, preferred_options_json
+			preview_token, tier1_edits_json, preferred_options_json, voucher_reservation_ref
 		) VALUES (
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?
+			?, ?, ?, ?
 		)
 		ON CONFLICT(print_code) DO UPDATE SET
 			filename = excluded.filename,
@@ -141,7 +144,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			voucher_code = excluded.voucher_code,
 			preview_token = excluded.preview_token,
 			tier1_edits_json = excluded.tier1_edits_json,
-			preferred_options_json = excluded.preferred_options_json
+			preferred_options_json = excluded.preferred_options_json,
+			voucher_reservation_ref = excluded.voucher_reservation_ref
 	`);
 
 	function upsertJob(code, job) {
@@ -167,7 +171,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			job.voucherCode ? String(job.voucherCode) : null,
 			job.previewToken ? String(job.previewToken) : null,
 			job.tier1Edits ? JSON.stringify(job.tier1Edits) : null,
-			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null
+			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null,
+			job.voucherReservationRef ? String(job.voucherReservationRef) : null
 		);
 	}
 
@@ -331,6 +336,20 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		return res.changes > 0;
 	}
 
+	function listRedeemedVouchers() {
+		const rows = db.prepare(`
+			SELECT code, redeemed_at, discount_cents, payment_reference
+			FROM redeemed_vouchers
+			ORDER BY redeemed_at DESC
+		`).all();
+		return rows.map((r) => ({
+			code: r.code,
+			redeemedAt: Number(r.redeemed_at) || 0,
+			discountCents: Number(r.discount_cents) || 0,
+			paymentReference: r.payment_reference || null,
+		}));
+	}
+
 	function getJournalMode() {
 		const row = db.prepare('PRAGMA journal_mode').get();
 		return row ? String(row.journal_mode || '').toLowerCase() : null;
@@ -359,6 +378,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		isVoucherRedeemed,
 		redeemVoucher,
 		releaseVoucherReservation,
+		listRedeemedVouchers,
 		getJournalMode,
 		syncLegacyJsonIfModified,
 		close,

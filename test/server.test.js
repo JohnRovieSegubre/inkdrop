@@ -38,6 +38,7 @@ const {
 	fitImageToPaper,
 	refitPdfForPaper,
 	formatPaymentReference,
+	voidPreAuthByRef,
 } = require('../server');
 
 let server;
@@ -1670,6 +1671,196 @@ describe('PR #16: wave-pr12-peer-review hardening regressions', () => {
 				headers: { Authorization: 'Bearer secret-admin-key-test' },
 			});
 			assert.equal(ok.status, 200);
+		} finally {
+			if (savedKey === undefined) delete process.env.ADMIN_API_KEY;
+			else process.env.ADMIN_API_KEY = savedKey;
+		}
+	});
+});
+
+
+describe('Admin Ops Dashboard backend endpoints', () => {
+	it('lists redeemed vouchers from SQLite without PII via store.listRedeemedVouchers()', () => {
+		store.redeemVoucher('ADM100', { discountCents: 109, paymentReference: 'ADM001' });
+		const rows = store.listRedeemedVouchers();
+		const found = rows.find((r) => r.code === 'ADM100');
+		assert.ok(found);
+		assert.equal(found.discountCents, 109);
+		assert.equal(found.paymentReference, 'ADM001');
+		assert.equal(typeof found.redeemedAt, 'number');
+		store.releaseVoucherReservation('ADM100', 'ADM001');
+	});
+
+	it('enforces auth + no-store on GET /admin/jobs and strips all PII fields', async () => {
+		const savedKey = process.env.ADMIN_API_KEY;
+		const savedVouchers = process.env.PROMO_VOUCHERS;
+		process.env.ADMIN_API_KEY = 'admin-jobs-secret';
+		process.env.PROMO_VOUCHERS = 'ADMCHECK:50,ADM200:100%';
+		store.upsertJob('774411', {
+			filename: 'secret-774411.pdf',
+			originalName: 'John_TaxReturn_2026_SIN.pdf',
+			numPages: 3,
+			isImage: false,
+			createdAt: Date.now() - 5 * 60 * 1000,
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentIntentId: 'pi_live_999999ADM991',
+			paymentReference: 'ADM991',
+			previewToken: 'super-secret-preview-token',
+			voucherCode: 'ADMCHECK',
+		});
+		store.redeemVoucher('ADMCHECK', { discountCents: 50, paymentReference: 'ADM991' });
+
+		try {
+			const unauth = await fetch(`${baseUrl}/admin/jobs`);
+			assert.equal(unauth.status, 401);
+			assert.equal(unauth.headers.get('cache-control'), 'no-store');
+
+			const ok = await fetch(`${baseUrl}/admin/jobs`, {
+				headers: { 'x-admin-api-key': 'admin-jobs-secret' },
+			});
+			assert.equal(ok.status, 200);
+			assert.equal(ok.headers.get('cache-control'), 'no-store');
+			const body = await ok.json();
+
+			const rawJson = JSON.stringify(body);
+			assert.equal(rawJson.includes('John_TaxReturn_2026_SIN.pdf'), false);
+			assert.equal(rawJson.includes('secret-774411.pdf'), false);
+			assert.equal(rawJson.includes('super-secret-preview-token'), false);
+			assert.equal(rawJson.includes('774411'), false);
+
+			const active = body.activeJobs.find((j) => j.paymentReference === 'ADM991');
+			assert.ok(active);
+			assert.equal(active.canVoidPreAuth, true);
+			assert.equal(active.numPages, 3);
+			assert.equal(active.originalName, undefined);
+			assert.equal(active.filename, undefined);
+			assert.equal(active.previewToken, undefined);
+
+			assert.ok(Array.isArray(body.recentReceipts));
+			assert.equal(body.vouchers.configuredCount, 2);
+			assert.ok(body.vouchers.redeemedCount >= 1);
+			assert.ok(body.vouchers.totalDiscountCents >= 50);
+		} finally {
+			store.releaseVoucherReservation('ADMCHECK', 'ADM991');
+			const all = store.readAllJobs();
+			delete all['774411'];
+			store.writeAllJobs(all);
+			if (savedKey === undefined) delete process.env.ADMIN_API_KEY;
+			else process.env.ADMIN_API_KEY = savedKey;
+			if (savedVouchers === undefined) delete process.env.PROMO_VOUCHERS;
+			else process.env.PROMO_VOUCHERS = savedVouchers;
+		}
+	});
+
+	it('voids only unprinted, unlocked requires_capture live pre-auths and releases voucher reservations', async () => {
+		let canceledId = null;
+		const fakeStripe = {
+			paymentIntents: {
+				retrieve: async (id) => ({ id, status: 'requires_capture' }),
+				cancel: async (id) => { canceledId = id; return { id, status: 'canceled' }; },
+			},
+		};
+
+		// 1. Happy path: unprinted, unlocked requires_capture job with voucher reservation
+		store.upsertJob('882211', {
+			filename: 'preauth-882211.pdf',
+			originalName: 'doc.pdf',
+			numPages: 2,
+			createdAt: Date.now() - 10 * 60 * 1000,
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentIntentId: 'pi_live_test_VOD101',
+			paymentReference: 'VOD101',
+			voucherCode: 'VODVCH',
+			voucherReservationRef: 'rsv_vod101',
+		});
+		store.redeemVoucher('VODVCH', { discountCents: 50, paymentReference: 'rsv_vod101' });
+
+		const res = await voidPreAuthByRef('VOD101', { stripeClient: fakeStripe });
+		assert.equal(res.status, 200);
+		assert.equal(res.body.voided, true);
+		assert.equal(res.body.voucherReleased, true);
+		assert.equal(canceledId, 'pi_live_test_VOD101');
+		assert.equal(store.isVoucherRedeemed('VODVCH'), false);
+		const updated = store.readAllJobs()['882211'];
+		assert.equal(Boolean(updated.paymentAuthorized), false);
+		assert.equal(updated.lastPaymentEvent, 'preauth_admin_voided');
+
+		// 2. Guard: already-printed job -> 409
+		store.upsertJob('882212', {
+			filename: 'printed-882212.pdf',
+			originalName: 'doc2.pdf',
+			numPages: 1,
+			createdAt: Date.now(),
+			paid: true,
+			paymentAuthorized: false,
+			printed: true,
+			paymentIntentId: 'pi_live_test_VOD102',
+			paymentReference: 'VOD102',
+		});
+		const printedRes = await voidPreAuthByRef('VOD102', { stripeClient: fakeStripe });
+		assert.equal(printedRes.status, 409);
+
+		// 3. Guard: locked job -> 409
+		store.upsertJob('882213', {
+			filename: 'locked-882213.pdf',
+			originalName: 'doc3.pdf',
+			numPages: 1,
+			createdAt: Date.now(),
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentIntentId: 'pi_live_test_VOD103',
+			paymentReference: 'VOD103',
+		});
+		store.acquirePrintLock('882213');
+		const lockedRes = await voidPreAuthByRef('VOD103', { stripeClient: fakeStripe });
+		assert.equal(lockedRes.status, 409);
+		store.releasePrintLock('882213');
+
+		// 4. Guard: mock PaymentIntent -> 400
+		store.upsertJob('882214', {
+			filename: 'mock-882214.pdf',
+			originalName: 'doc4.pdf',
+			numPages: 1,
+			createdAt: Date.now(),
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentIntentId: 'pi_mock_VOD104',
+			paymentReference: 'VOD104',
+		});
+		const mockRes = await voidPreAuthByRef('VOD104', { stripeClient: fakeStripe });
+		assert.equal(mockRes.status, 400);
+
+		// Cleanup
+		const all = store.readAllJobs();
+		delete all['882211'];
+		delete all['882212'];
+		delete all['882213'];
+		delete all['882214'];
+		store.writeAllJobs(all);
+	});
+
+	it('gates POST /admin/sweep-preauths with auth and skips cleanly in MOCK_PAYMENTS mode', async () => {
+		const savedKey = process.env.ADMIN_API_KEY;
+		process.env.ADMIN_API_KEY = 'sweep-secret';
+		try {
+			const unauth = await fetch(`${baseUrl}/admin/sweep-preauths`, { method: 'POST' });
+			assert.equal(unauth.status, 401);
+
+			const ok = await fetch(`${baseUrl}/admin/sweep-preauths`, {
+				method: 'POST',
+				headers: { Authorization: 'Bearer sweep-secret' },
+			});
+			assert.equal(ok.status, 200);
+			assert.equal(ok.headers.get('cache-control'), 'no-store');
+			const data = await ok.json();
+			assert.equal(data.voided, 0);
+			assert.equal(data.skipped, true);
 		} finally {
 			if (savedKey === undefined) delete process.env.ADMIN_API_KEY;
 			else process.env.ADMIN_API_KEY = savedKey;
