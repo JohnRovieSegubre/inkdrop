@@ -113,7 +113,7 @@
             <span id="kpiConv" class="hint">0% upload→paid</span>
           </div>
           <div class="admin-stat-box">
-            <span class="hint">Tax Collected</span>
+            <span id="kpiTaxLabel" class="hint">Tax Collected</span>
             <strong id="kpiTax">CA$0.00</strong>
             <span id="kpiGross" class="hint">Gross CA$0.00</span>
           </div>
@@ -230,6 +230,7 @@
         kpiShares: document.getElementById('kpiShares'),
         kpiSubtotal: document.getElementById('kpiSubtotal'),
         kpiConv: document.getElementById('kpiConv'),
+        kpiTaxLabel: document.getElementById('kpiTaxLabel'),
         kpiTax: document.getElementById('kpiTax'),
         kpiGross: document.getElementById('kpiGross'),
         kpiAvgTicket: document.getElementById('kpiAvgTicket'),
@@ -437,6 +438,9 @@
         el.kpiShares.textContent = colorPct + '% color · ' + duplexPct + '% duplex';
         el.kpiSubtotal.textContent = formatMoney(m.grossSubtotalCents);
         el.kpiConv.textContent = convPct + '% upload→paid (' + (Number(m.uploadedJobs) || 0) + ' uploads)';
+        if (el.kpiTaxLabel) {
+          el.kpiTaxLabel.textContent = (m.taxLabel || 'Tax') + ' Collected' + (m.taxInclusive ? ' (incl.)' : '');
+        }
         el.kpiTax.textContent = formatMoney(m.totalTaxCents);
         el.kpiGross.textContent = 'Gross ' + formatMoney(m.grossTotalCents);
         el.kpiAvgTicket.textContent = formatMoney(m.avgTicketCents);
@@ -473,7 +477,9 @@
         var v = vouchers || {};
         var configured = Number(v.configuredCount) || 0;
         var redeemedCount = Number(v.redeemedCount) || 0;
-        el.voucherSummary.textContent = configured + ' configured · ' + redeemedCount + ' redeemed';
+        var reservedCount = Number(v.reservedCount) || 0;
+        el.voucherSummary.textContent = configured + ' configured · ' + redeemedCount + ' redeemed'
+          + (reservedCount > 0 ? ' · ' + reservedCount + ' reserved' : '');
         el.vchConfigured.textContent = String(configured);
         el.vchRedeemed.textContent = String(redeemedCount);
         el.vchDiscount.textContent = formatMoney(v.totalDiscountCents);
@@ -486,10 +492,14 @@
         el.vouchersTableWrap.innerHTML = '<table class="admin-table">'
           + '<thead><tr><th>Code</th><th>Discount</th><th>Reference</th><th>Redeemed</th></tr></thead><tbody>'
           + rows.slice(0, 15).map(function (r) {
+            var isReserved = Boolean(r.reserved) || r.status === 'reserved';
+            var refCell = isReserved
+              ? '<span class="status-pill status-warn">Reserved</span>'
+              : '<code>' + esc(r.paymentReference || '—') + '</code>';
             return '<tr>'
               + '<td><code>' + esc(r.code) + '</code></td>'
               + '<td>' + esc(formatMoney(r.discountCents)) + '</td>'
-              + '<td><code>' + esc(r.paymentReference || '—') + '</code></td>'
+              + '<td>' + refCell + '</td>'
               + '<td>' + esc(formatTimestamp(r.redeemedAt)) + '</td>'
               + '</tr>';
           }).join('')
@@ -577,7 +587,7 @@
               + '<td>' + esc(spec) + '</td>'
               + '<td>' + esc(formatMoney(r.rawSubtotalCents != null ? r.rawSubtotalCents : r.subtotalCents, cur)) + '</td>'
               + '<td class="' + (disc > 0 ? 'receipt-discount' : '') + '">' + esc(discText) + '</td>'
-              + '<td>' + esc(formatMoney(r.taxCents, cur)) + '</td>'
+              + '<td>' + esc(formatMoney(r.taxCents, cur) + (r.taxInclusive ? ' (incl.)' : '')) + '</td>'
               + '<td><strong>' + esc(formatMoney(r.totalCents, cur)) + '</strong></td>'
               + '<td><a class="placard-link" href="' + esc(href) + '" target="_blank" rel="noopener">View</a></td>'
               + '</tr>';

@@ -597,6 +597,9 @@ async function voidPreAuthByRef(rawRef, { nowMs = Date.now(), stripeClient = str
 			},
 		};
 	}
+	if (store.isPrintLocked(matchedCode)) {
+		return { status: 409, body: { error: 'Job is currently printing and cannot be voided.' } };
+	}
 
 	await stripeClient.paymentIntents.cancel(piId);
 
@@ -662,14 +665,20 @@ app.get('/admin/jobs', requireAdminOrLocalhost, (req, res) => {
 			);
 			const opts = job.printOptions || job.preferredOptions || {};
 			const createdAt = typeof job.createdAt === 'number' ? job.createdAt : 0;
+			const isColor = opts.color !== undefined
+				? String(opts.color).toLowerCase() === 'color'
+				: (opts.isColor === true || opts.isColor === 'true');
+			const isDuplex = opts.duplex !== undefined
+				? String(opts.duplex).toLowerCase() !== 'none'
+				: (opts.isDuplex === true || opts.isDuplex === 'true');
 			return {
 				jobRef,
 				paymentReference,
 				numPages: Number(job.numPages) || 1,
 				copies: Number(opts.copies) || 1,
-				isColor: Boolean(opts.isColor),
-				paperSize: opts.paperSize === 'legal' ? 'legal' : 'letter',
-				isDuplex: Boolean(opts.isDuplex),
+				isColor,
+				paperSize: String(opts.paperSize || '').toLowerCase() === 'legal' ? 'legal' : 'letter',
+				isDuplex,
 				createdAt,
 				ageMinutes: createdAt > 0 ? Math.max(0, Math.round((now - createdAt) / 60000)) : 0,
 				paid: Boolean(job.paid),
@@ -691,8 +700,28 @@ app.get('/admin/jobs', requireAdminOrLocalhost, (req, res) => {
 	const recentReceipts = allReceipts.slice(-25).reverse();
 
 	const configuredVouchers = getConfiguredVouchers();
-	const redeemed = store.listRedeemedVouchers();
-	const totalDiscountCents = redeemed.reduce((sum, r) => sum + (Number(r.discountCents) || 0), 0);
+	const rawVouchers = store.listRedeemedVouchers();
+	let redeemedCount = 0;
+	let reservedCount = 0;
+	let totalDiscountCents = 0;
+	const redeemed = rawVouchers.map((r) => {
+		const ref = String(r.paymentReference || '');
+		const isReserved = /^(?:rsv_|res:)/i.test(ref);
+		if (isReserved) {
+			reservedCount += 1;
+		} else {
+			redeemedCount += 1;
+			totalDiscountCents += Number(r.discountCents) || 0;
+		}
+		return {
+			code: r.code,
+			discountCents: Number(r.discountCents) || 0,
+			paymentReference: isReserved ? null : (r.paymentReference || null),
+			redeemedAt: r.redeemedAt,
+			reserved: isReserved,
+			status: isReserved ? 'reserved' : 'redeemed',
+		};
+	});
 
 	return res.json({
 		ts: new Date(now).toISOString(),
@@ -700,7 +729,8 @@ app.get('/admin/jobs', requireAdminOrLocalhost, (req, res) => {
 		recentReceipts,
 		vouchers: {
 			configuredCount: configuredVouchers.size,
-			redeemedCount: redeemed.length,
+			redeemedCount,
+			reservedCount,
 			totalDiscountCents,
 			redeemed,
 		},
@@ -829,6 +859,8 @@ app.get('/metrics/pilot', requireAdminOrLocalhost, (req, res) => {
 		grossSubtotalCents,
 		totalTaxCents,
 		grossTotalCents,
+		taxLabel: TAX_LABEL,
+		taxInclusive: TAX_INCLUSIVE,
 		avgTicketCents: completedJobs > 0 ? Math.round(grossTotalCents / completedJobs) : 0,
 		colorShare: completedJobs > 0 ? Number((colorJobs / completedJobs).toFixed(4)) : 0,
 		duplexShare: completedJobs > 0 ? Number((duplexJobs / completedJobs).toFixed(4)) : 0,
@@ -1310,7 +1342,7 @@ app.post('/create-payment-intent', async (req, res) => {
 		return res.json({
 			paymentIntentId: job.paymentIntentId,
 			clientSecret: null,
-			freeVoucher: freeVoucher || true,
+			freeVoucher: true,
 			voucherCode: appliedVoucher.code,
 			rawSubtotalCents,
 			discountCents,
@@ -1686,6 +1718,11 @@ app.post('/print', async (req, res) => {
 				}
 			} catch (cancelErr) {
 				console.error('Failed to cancel uncaptured PaymentIntent after print failure:', cancelErr.message);
+				if (job.voucherCode && job.voucherReservationRef) {
+					console.warn('Voucher reservation remains held (fail-closed) after PaymentIntent cancel failure:', {
+						voucherCode: job.voucherCode,
+					});
+				}
 			}
 		}
 		recordPilotMetric({

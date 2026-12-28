@@ -1676,6 +1676,120 @@ describe('PR #16: wave-pr12-peer-review hardening regressions', () => {
 			else process.env.ADMIN_API_KEY = savedKey;
 		}
 	});
+
+	it('maps printOptions (IPP + string booleans), redacts reserved vouchers, and exposes tax metadata', async () => {
+		const savedKey = process.env.ADMIN_API_KEY;
+		process.env.ADMIN_API_KEY = 'p2-verify-secret';
+		store.upsertJob('919101', {
+			filename: 'opt-919101.pdf',
+			originalName: 'ipp.pdf',
+			numPages: 4,
+			createdAt: Date.now(),
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentReference: 'OPT101',
+			printOptions: { copies: 2, color: 'color', duplex: 'DuplexNoTumble', paperSize: 'Legal' },
+		});
+		store.upsertJob('919102', {
+			filename: 'opt-919102.pdf',
+			originalName: 'strbool.pdf',
+			numPages: 2,
+			createdAt: Date.now(),
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentReference: 'OPT102',
+			printOptions: { copies: '1', isColor: 'false', isDuplex: 'false', paperSize: 'letter' },
+		});
+		store.redeemVoucher('RSVTEST1', { discountCents: 100, paymentReference: 'rsv_1700000000_919101' });
+
+		try {
+			const res = await fetch(`${baseUrl}/admin/jobs`, {
+				headers: { 'x-admin-api-key': 'p2-verify-secret' },
+			});
+			assert.equal(res.status, 200);
+			const body = await res.json();
+
+			const raw = JSON.stringify(body);
+			assert.equal(raw.includes('919101'), false, 'raw print_code inside rsv_ ref must be redacted');
+			assert.equal(raw.includes('rsv_1700000000'), false);
+
+			const j1 = body.activeJobs.find((j) => j.paymentReference === 'OPT101');
+			assert.ok(j1);
+			assert.equal(j1.isColor, true);
+			assert.equal(j1.isDuplex, true);
+			assert.equal(j1.paperSize, 'legal');
+			assert.equal(j1.copies, 2);
+
+			const j2 = body.activeJobs.find((j) => j.paymentReference === 'OPT102');
+			assert.ok(j2);
+			assert.equal(j2.isColor, false);
+			assert.equal(j2.isDuplex, false);
+			assert.equal(j2.paperSize, 'letter');
+
+			const rsv = body.vouchers.redeemed.find((v) => v.code === 'RSVTEST1');
+			assert.ok(rsv);
+			assert.equal(rsv.reserved, true);
+			assert.equal(rsv.status, 'reserved');
+			assert.equal(rsv.paymentReference, null);
+			assert.ok(body.vouchers.reservedCount >= 1);
+
+			const metricsRes = await fetch(`${baseUrl}/metrics/pilot`, {
+				headers: { 'x-admin-api-key': 'p2-verify-secret' },
+			});
+			assert.equal(metricsRes.status, 200);
+			const metrics = await metricsRes.json();
+			assert.equal(typeof metrics.taxLabel, 'string');
+			assert.equal(typeof metrics.taxInclusive, 'boolean');
+		} finally {
+			store.releaseVoucherReservation('RSVTEST1', 'rsv_1700000000_919101');
+			const all = store.readAllJobs();
+			delete all['919101'];
+			delete all['919102'];
+			store.writeAllJobs(all);
+			if (savedKey === undefined) delete process.env.ADMIN_API_KEY;
+			else process.env.ADMIN_API_KEY = savedKey;
+		}
+	});
+
+	it('re-checks store.isPrintLocked() after Stripe retrieve() before canceling pre-auth', async () => {
+		let cancelCalled = false;
+		store.upsertJob('919103', {
+			filename: 'race-919103.pdf',
+			originalName: 'race.pdf',
+			numPages: 1,
+			createdAt: Date.now(),
+			paid: false,
+			paymentAuthorized: true,
+			printed: false,
+			paymentIntentId: 'pi_live_race_VOD999',
+			paymentReference: 'VOD999',
+		});
+		const racingStripe = {
+			paymentIntents: {
+				retrieve: async (id) => {
+					// Simulate /print acquiring the print lock while retrieve() is in flight
+					store.acquirePrintLock('919103');
+					return { id, status: 'requires_capture' };
+				},
+				cancel: async () => {
+					cancelCalled = true;
+					return { status: 'canceled' };
+				},
+			},
+		};
+		try {
+			const res = await voidPreAuthByRef('VOD999', { stripeClient: racingStripe });
+			assert.equal(res.status, 409);
+			assert.equal(cancelCalled, false);
+		} finally {
+			store.releasePrintLock('919103');
+			const all = store.readAllJobs();
+			delete all['919103'];
+			store.writeAllJobs(all);
+		}
+	});
 });
 
 
