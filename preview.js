@@ -209,6 +209,147 @@ async function applyTier1EditsToPdf(pdfBuffer, { pageRange = 'all', rotationDeg 
 	};
 }
 
+const PHOTO_PRINT_SIZES = {
+	'4x6': { widthIn: 4, heightIn: 6 },
+	'5x7': { widthIn: 5, heightIn: 7 },
+	'6x8': { widthIn: 6, heightIn: 8 },
+};
+const PASSPORT_CA_IN = { widthIn: 50 / 25.4, heightIn: 70 / 25.4 };
+
+/**
+ * Auto-crop an 8.5x11 carrier PDF (or pre-rasterized PNG buffer) to 4x6 thermal
+ * shipping label output at 203 or 300 DPI. Strictly removes temp dir in finally.
+ */
+async function cropShippingLabel(pdfBuffer, { dpi = 203, sourcePngBuffer = null } = {}) {
+	const safeDpi = Number(dpi) === 300 ? 300 : 203;
+	const widthPx = Math.round(4 * safeDpi);
+	const heightPx = Math.round(6 * safeDpi);
+	const pageW = 288; // 4 in * 72 pt/in
+	const pageH = 432; // 6 in * 72 pt/in
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-lbl-'));
+	try {
+		let pngBuffer = null;
+		if (Buffer.isBuffer(sourcePngBuffer) && sourcePngBuffer.length > 0) {
+			pngBuffer = await sharp(sourcePngBuffer, { limitInputPixels: 40_000_000 })
+				.rotate()
+				.resize(widthPx, heightPx, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } })
+				.png({ compressionLevel: 6 })
+				.toBuffer();
+		} else if (Buffer.isBuffer(pdfBuffer) && pdfBuffer.length > 0) {
+			const srcPdfPath = path.join(tmpDir, 'src.pdf');
+			const outPrefix = path.join(tmpDir, 'lbl');
+			fs.writeFileSync(srcPdfPath, pdfBuffer);
+			try {
+				await execFileAsync('pdftoppm', [
+					'-png',
+					'-r', String(safeDpi),
+					'-f', '1',
+					'-l', '1',
+					'-singlefile',
+					srcPdfPath,
+					outPrefix,
+				], { timeout: 10000, maxBuffer: 16 * 1024 * 1024 });
+				const renderedPath = `${outPrefix}.png`;
+				if (fs.existsSync(renderedPath)) {
+					const rawPng = fs.readFileSync(renderedPath);
+					pngBuffer = await sharp(rawPng, { limitInputPixels: 40_000_000 })
+						.trim({ threshold: 10 })
+						.resize(widthPx, heightPx, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } })
+						.png({ compressionLevel: 6 })
+						.toBuffer();
+				}
+			} catch (_) {
+				// pdftoppm unavailable — fall through to vector pdf-lib 4x6 refit below
+			}
+		}
+
+		const outDoc = await PDFDocument.create();
+		const outPage = outDoc.addPage([pageW, pageH]);
+		if (pngBuffer) {
+			const embeddedImg = await outDoc.embedPng(pngBuffer);
+			outPage.drawImage(embeddedImg, { x: 0, y: 0, width: pageW, height: pageH });
+		} else if (Buffer.isBuffer(pdfBuffer) && pdfBuffer.length > 0) {
+			const srcDoc = await PDFDocument.load(pdfBuffer);
+			const [srcPage] = await outDoc.embedPages([srcDoc.getPage(0)]);
+			const { width: sw, height: sh } = srcPage.size();
+			const scale = Math.min(pageW / sw, pageH / sh);
+			const dw = sw * scale;
+			const dh = sh * scale;
+			outPage.drawPage(srcPage, {
+				x: (pageW - dw) / 2,
+				y: (pageH - dh) / 2,
+				width: dw,
+				height: dh,
+			});
+		} else {
+			throw new Error('cropShippingLabel requires either pdfBuffer or sourcePngBuffer.');
+		}
+		const outPdfBuffer = Buffer.from(await outDoc.save());
+		return {
+			pdfBuffer: outPdfBuffer,
+			pngBuffer,
+			widthPx,
+			heightPx,
+			dpi: safeDpi,
+			pagePt: { width: pageW, height: pageH },
+		};
+	} finally {
+		try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+	}
+}
+
+/**
+ * Crop a photo to 4x6, 5x7, 6x8 (or Canadian 50x70mm passport preset) at target DPI,
+ * returning a low-DPI warning if the source image lacks sufficient resolution.
+ */
+async function cropPhotoForSize(imageBuffer, { size = '4x6', dpi = 300, minDpi = 150, passport = false } = {}) {
+	if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+		throw new Error('cropPhotoForSize requires a non-empty imageBuffer.');
+	}
+	const key = String(size || '4x6').trim().toLowerCase();
+	const dims = passport ? PASSPORT_CA_IN : PHOTO_PRINT_SIZES[key];
+	if (!dims) {
+		throw new Error(`Unsupported photo size "${size}". Use 4x6, 5x7, or 6x8.`);
+	}
+	const safeDpi = Math.max(72, Math.min(600, parseInt(dpi, 10) || 300));
+	const targetWPx = Math.round(dims.widthIn * safeDpi);
+	const targetHPx = Math.round(dims.heightIn * safeDpi);
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-pho-'));
+	try {
+		const img = sharp(imageBuffer, { limitInputPixels: 40_000_000 }).rotate();
+		const meta = await img.metadata();
+		const srcW = Number(meta.width) || 0;
+		const srcH = Number(meta.height) || 0;
+		if (srcW < 1 || srcH < 1) {
+			throw new Error('Could not read source image dimensions.');
+		}
+		const effectiveDpi = Math.min(srcW / dims.widthIn, srcH / dims.heightIn);
+		const lowDpiWarning = effectiveDpi < minDpi;
+		const buffer = await img
+			.resize(targetWPx, targetHPx, { fit: 'cover', position: 'centre' })
+			.png({ compressionLevel: 6 })
+			.toBuffer();
+
+		return {
+			buffer,
+			size: passport ? 'passport-50x70mm' : key,
+			dpi: safeDpi,
+			effectiveDpi: Math.round(effectiveDpi),
+			widthPx: targetWPx,
+			heightPx: targetHPx,
+			lowDpiWarning,
+			warningMessage: lowDpiWarning
+				? `Low resolution (${Math.round(effectiveDpi)} DPI effective; recommended >= ${minDpi} DPI). Print may appear blurry.`
+				: null,
+			passport: Boolean(passport),
+		};
+	} finally {
+		try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+	}
+}
+
 module.exports = {
 	generatePreviewToken,
 	timingSafeTokenMatch,
@@ -218,4 +359,6 @@ module.exports = {
 	parsePageRange,
 	renderPdfPagePreview,
 	applyTier1EditsToPdf,
+	cropShippingLabel,
+	cropPhotoForSize,
 };

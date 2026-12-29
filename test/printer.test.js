@@ -9,6 +9,8 @@ const {
 	IPP_OP_VALIDATE_JOB,
 	IPP_OP_GET_JOB_ATTRIBUTES,
 	IPP_OP_GET_PRINTER_ATTRIBUTES,
+	IPP_FINISHINGS_STAPLE,
+	IPP_MEDIA_TYPE_CARDSTOCK,
 	IPP_JOB_STATES,
 	TAG_INTEGER,
 	TAG_BOOLEAN,
@@ -17,11 +19,22 @@ const {
 	TAG_MIME_MEDIA_TYPE,
 	encodeAttr,
 	parseIppResponse,
+	mapPrintOptionsToIpp,
+	buildDocumentJobAttrs,
+	buildZplLabelPayload,
+	getEngineConfigs,
 	checkPrinterReady,
+	checkEngineReady,
 	validatePrintJob,
 	getJobAttributes,
 	sendPrintJob,
+	sendEngineJob,
 } = require('../printer');
+const net = require('node:net');
+const sharp = require('sharp');
+const { PDFDocument } = require('pdf-lib');
+const { cropShippingLabel, cropPhotoForSize } = require('../preview');
+const { collectTelemetry } = require('../telemetry');
 
 function buildIppReply({ versionMajor = 2, versionMinor = 0, statusCode = 0x0000, requestId = 1, groupTag = 0x04, attrs = [] }) {
 	const header = Buffer.alloc(8);
@@ -226,5 +239,170 @@ describe('Loopback IPP mock server tests (printer.js)', () => {
 
 	it('rejects malformed IPP response buffers shorter than 8 bytes', () => {
 		assert.throws(() => parseIppResponse(Buffer.from([1, 2, 3])), /shorter than 8 bytes/i);
+	});
+});
+
+describe('3-engine router, ZPL TCP mock, finishing, croppers & per-engine telemetry', () => {
+	it('defaults label and photo engines to disabled when feature flags are unset', async () => {
+		const cfgs = getEngineConfigs({});
+		assert.equal(cfgs.document.enabled, true);
+		assert.equal(cfgs.label.enabled, false);
+		assert.equal(cfgs.photo.enabled, false);
+		assert.equal(cfgs.document.finishingEnabled, false);
+
+		const labelStatus = await checkEngineReady('label', cfgs.label);
+		const photoStatus = await checkEngineReady('photo', cfgs.photo);
+		assert.equal(labelStatus.enabled, false);
+		assert.equal(labelStatus.ready, false);
+		assert.equal(photoStatus.enabled, false);
+		assert.equal(photoStatus.ready, false);
+		await assert.rejects(() => sendEngineJob('label', Buffer.from('^XA^XZ'), {}, cfgs.label), /disabled/i);
+		await assert.rejects(() => sendEngineJob('photo', Buffer.from('img'), {}, cfgs.photo), /disabled/i);
+	});
+
+	it('encodes cardstock media-type, staple finishing, duplexEdge, orientation, and scaleMode attributes', () => {
+		const ippOpts = mapPrintOptionsToIpp({
+			copies: 2,
+			paperSize: 'Letter',
+			duplexEdge: 'two-sided-short-edge',
+			color: 'color',
+			cardstock: true,
+			staple: true,
+			orientation: 'landscape',
+			scaleMode: 'actual',
+		});
+		assert.equal(ippOpts.sides, 'two-sided-short-edge');
+		assert.equal(ippOpts.mediaType, IPP_MEDIA_TYPE_CARDSTOCK);
+		assert.equal(ippOpts.finishing, IPP_FINISHINGS_STAPLE);
+		assert.equal(ippOpts.orientationRequested, 4);
+		assert.equal(ippOpts.printScaling, 'none');
+
+		const attrs = buildDocumentJobAttrs(ippOpts, { includeFinishing: true });
+		const joined = Buffer.concat(attrs);
+		assert.ok(joined.includes(Buffer.from('media-type', 'utf8')));
+		assert.ok(joined.includes(Buffer.from('cardstock', 'utf8')));
+		assert.ok(joined.includes(Buffer.from('finishings', 'utf8')));
+		assert.ok(joined.includes(Buffer.from('orientation-requested', 'utf8')));
+		assert.ok(joined.includes(Buffer.from('print-scaling', 'utf8')));
+	});
+
+	it('reports cardstockSupported and stapleSupported capabilities from IPP attributes', async () => {
+		await withMockIppServer(({ res, requestId }) => {
+			const reply = buildIppReply({
+				statusCode: 0x0000,
+				requestId,
+				groupTag: 0x04,
+				attrs: [
+					encodeAttr(TAG_ENUM, 'printer-state', 3),
+					encodeAttr(TAG_BOOLEAN, 'printer-is-accepting-jobs', true),
+					encodeAttr(TAG_KEYWORD, 'printer-state-reasons', 'none'),
+					encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format-supported', 'application/pdf'),
+					encodeAttr(TAG_KEYWORD, 'media-type-supported', 'stationery'),
+					encodeAttr(TAG_KEYWORD, '', 'cardstock'),
+					encodeAttr(TAG_ENUM, 'finishings-supported', 3),
+					encodeAttr(TAG_ENUM, '', IPP_FINISHINGS_STAPLE),
+				],
+			});
+			res.writeHead(200, { 'Content-Type': 'application/ipp', 'Content-Length': reply.length });
+			res.end(reply);
+		}, async (cfg) => {
+			const status = await checkPrinterReady(cfg);
+			assert.equal(status.ready, true);
+			assert.equal(status.capabilities.cardstockSupported, true);
+			assert.equal(status.capabilities.stapleSupported, true);
+		});
+	});
+
+	it('sends ZPL payload to a loopback TCP-9100 mock server for the label engine', async () => {
+		const received = [];
+		const server = net.createServer((socket) => {
+			socket.on('data', (chunk) => received.push(chunk));
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const port = server.address().port;
+		const labelCfg = { engine: 'label', enabled: true, mode: 'zpl', ip: '127.0.0.1', port, dpi: 203 };
+		try {
+			const probe = await checkEngineReady('label', labelCfg);
+			assert.equal(probe.ready, true);
+			const res = await sendEngineJob('label', Buffer.from('raw-label-data'), { printOptions: { copies: 3 } }, labelCfg);
+			assert.equal(res.protocol, 'zpl-9100');
+			const zplStr = Buffer.concat(received).toString('ascii');
+			assert.ok(zplStr.startsWith('^XA'));
+			assert.ok(zplStr.includes('^PW812'));
+			assert.ok(zplStr.includes('^LL1218'));
+			assert.ok(zplStr.includes('^PQ3'));
+			assert.ok(zplStr.trimEnd().endsWith('^XZ'));
+
+			const passthrough = buildZplLabelPayload(Buffer.from('^XA^FO10,10^FDHi^FS^XZ'));
+			assert.equal(passthrough.toString('ascii'), '^XA^FO10,10^FDHi^FS^XZ');
+		} finally {
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+
+	it('simulates both label and photo engines when enabled in simulate mode', async () => {
+		const labelRes = await sendEngineJob('label', Buffer.from('^XA^XZ'), {}, { engine: 'label', enabled: true, mode: 'simulate', dpi: 203 });
+		const photoRes = await sendEngineJob('photo', Buffer.from('png'), {}, { engine: 'photo', enabled: true, mode: 'simulate', sizesSupported: ['4x6', '5x7', '6x8'] });
+		assert.equal(labelRes.protocol, 'simulate');
+		assert.equal(photoRes.protocol, 'simulate');
+	});
+
+	it('crops 8.5x11 PDF / PNG to 4x6 shipping label at 203 and 300 DPI', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		const pdfBytes = Buffer.from(await doc.save());
+
+		const out203 = await cropShippingLabel(pdfBytes, { dpi: 203 });
+		assert.equal(out203.widthPx, 812);
+		assert.equal(out203.heightPx, 1218);
+		assert.deepEqual(out203.pagePt, { width: 288, height: 432 });
+		const croppedDoc = await PDFDocument.load(out203.pdfBuffer);
+		const { width, height } = croppedDoc.getPage(0).getSize();
+		assert.equal(Math.round(width), 288);
+		assert.equal(Math.round(height), 432);
+
+		const pngInput = await sharp({ create: { width: 1000, height: 1500, channels: 3, background: '#ffffff' } }).png().toBuffer();
+		const out300 = await cropShippingLabel(null, { dpi: 300, sourcePngBuffer: pngInput });
+		assert.equal(out300.widthPx, 1200);
+		assert.equal(out300.heightPx, 1800);
+		assert.ok(Buffer.isBuffer(out300.pngBuffer));
+	});
+
+	it('crops 4x6 / 5x7 / 6x8 photos and flags low-DPI warning on small images', async () => {
+		const hiRes = await sharp({ create: { width: 1800, height: 2400, channels: 3, background: '#cccccc' } }).png().toBuffer();
+		const out6x8 = await cropPhotoForSize(hiRes, { size: '6x8', dpi: 300 });
+		assert.equal(out6x8.widthPx, 1800);
+		assert.equal(out6x8.heightPx, 2400);
+		assert.equal(out6x8.lowDpiWarning, false);
+
+		const outPassport = await cropPhotoForSize(hiRes, { passport: true, dpi: 300 });
+		assert.equal(outPassport.size, 'passport-50x70mm');
+		assert.equal(outPassport.passport, true);
+
+		const lowRes = await sharp({ create: { width: 300, height: 450, channels: 3, background: '#999999' } }).png().toBuffer();
+		const outLow = await cropPhotoForSize(lowRes, { size: '4x6', dpi: 300, minDpi: 150 });
+		assert.equal(outLow.widthPx, 1200);
+		assert.equal(outLow.heightPx, 1800);
+		assert.equal(outLow.lowDpiWarning, true);
+		assert.match(outLow.warningMessage, /low resolution/i);
+	});
+
+	it('reports per-engine telemetry degradation without blocking document engine', async () => {
+		const snap = await collectTelemetry({
+			checkAllEnginesReadyFn: async () => ({
+				document: { enabled: true, ready: true, mode: 'simulate', state: 3, reasons: [], fatalReasons: [], markers: [] },
+				label: { enabled: true, ready: false, mode: 'zpl', state: 5, reasons: ['media-empty'], fatalReasons: ['media-empty'], markers: [] },
+				photo: { enabled: true, ready: true, mode: 'simulate', state: 3, reasons: [], fatalReasons: [], markers: [{ name: 'ribbon', level: 8 }] },
+			}),
+			uploadsDir: process.cwd(),
+			lowTonerPct: 15,
+		});
+		assert.equal(snap.status, 'ok');
+		assert.equal(snap.printer.ready, true);
+		assert.equal(snap.engines.document.ready, true);
+		assert.equal(snap.engines.label.ready, false);
+		assert.equal(snap.engines.label.degraded, true);
+		assert.equal(snap.engines.photo.degraded, true);
+		assert.deepEqual(snap.degradedEngines, ['label', 'photo']);
 	});
 });
