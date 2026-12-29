@@ -1980,4 +1980,28 @@ describe('Admin Ops Dashboard backend endpoints', () => {
 			else process.env.ADMIN_API_KEY = savedKey;
 		}
 	});
+
+	it('serves PR #11 session cleanup, capability clamping, and 1–49¢ waiver copy across index.html and kiosk.html', async () => {
+		const fs = await import('node:fs');
+		const vm = await import('node:vm');
+		const indexHtml = fs.readFileSync('public/index.html', 'utf8');
+		const kioskHtml = fs.readFileSync('public/kiosk.html', 'utf8');
+
+		for (const [name, html] of [['index.html', indexHtml], ['kiosk.html', kioskHtml]]) {
+			const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)];
+			assert.ok(scripts.length > 0, `${name} should contain inline script`);
+			for (const match of scripts) {
+				const code = match[1].trim();
+				if (code) new vm.Script(code, { filename: name });
+			}
+			assert.match(html, /data\.capabilities/);
+			assert.match(html, /applyPrinterCapabilities\(/);
+		}
+
+		assert.match(indexHtml, /clearActiveJobSession\(\)/);
+		assert.match(indexHtml, /preferredOptions/);
+		assert.match(indexHtml, /humanizePrinterReason\(/);
+		assert.match(indexHtml, /remainderWaivedCents/);
+		assert.match(indexHtml, /waived/);
+	});
 });

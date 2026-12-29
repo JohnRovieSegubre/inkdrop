@@ -159,6 +159,7 @@
     let paymentConfirmed = false;
     let isRequestInFlight = false;
     let printerAvailable = true;
+    let printerCapabilities = null;
     let supportContact = null;
     let currentPaymentRef = null;
     let pricing = {
@@ -560,12 +561,41 @@
       return parts.join(' ');
     }
 
+    function applyPrinterCapabilities(caps) {
+      if (!caps || typeof caps !== 'object') return;
+      printerCapabilities = caps;
+      const colorOpt = ui.colorSelect.querySelector('option[value="color"]');
+      const legalOpt = ui.paperSelect.querySelector('option[value="legal"]');
+      let changed = false;
+      if (colorOpt) {
+        colorOpt.disabled = caps.colorSupported === false;
+        if (caps.colorSupported === false && ui.colorSelect.value === 'color') {
+          ui.colorSelect.value = 'bw';
+          changed = true;
+        }
+      }
+      if (legalOpt) {
+        legalOpt.disabled = caps.legalSupported === false;
+        if (caps.legalSupported === false && ui.paperSelect.value === 'legal') {
+          ui.paperSelect.value = 'letter';
+          changed = true;
+        }
+      }
+      if (caps.duplexSupported === false && ui.duplexToggle.checked) {
+        ui.duplexToggle.checked = false;
+        changed = true;
+      }
+      if (changed && typeof updateTotal === 'function') updateTotal();
+      if (!paymentConfirmed) setOptionsLocked(false);
+    }
+
     function setOptionsLocked(locked) {
+      const caps = printerCapabilities || {};
       ui.copiesDec.disabled = locked;
       ui.copiesInc.disabled = locked;
       ui.colorSelect.disabled = locked;
       ui.paperSelect.disabled = locked;
-      ui.duplexToggle.disabled = locked || (Number(currentJob.numPages) <= 1);
+      ui.duplexToggle.disabled = locked || caps.duplexSupported === false || (Number(currentJob.numPages) <= 1);
     }
 
     function applyPrinterAvailability() {
@@ -597,6 +627,9 @@
       try {
         const resp = await fetchWithTimeout('/printer/status', {}, 8000);
         const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.capabilities) {
+          applyPrinterCapabilities(data.capabilities);
+        }
         if (resp.ok && data.ready) {
           printerAvailable = true;
           const label = data.mode === 'simulate'

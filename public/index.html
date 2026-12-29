@@ -383,6 +383,36 @@
         let stripeInstance = null;
         let stripeElements = null;
         let activePaymentIntentId = null;
+        let printerCapabilities = null;
+
+        function applyPrinterCapabilities(caps) {
+            const c = caps && typeof caps === 'object' ? caps : null;
+            const noColor = c ? c.colorSupported === false : false;
+            const noLegal = c ? c.legalSupported === false : false;
+            const noDuplex = c ? c.duplexSupported === false : false;
+            const estColorOpt = estColorSelect.querySelector('option[value="color"]');
+            const expColorOpt = expColorSelect.querySelector('option[value="color"]');
+            const estLegalOpt = estPaperSelect.querySelector('option[value="legal"]');
+            const expLegalOpt = expPaperSelect.querySelector('option[value="legal"]');
+            if (estColorOpt) estColorOpt.disabled = noColor;
+            if (expColorOpt) expColorOpt.disabled = noColor;
+            if (noColor) {
+                if (estColorSelect.value === 'color') estColorSelect.value = 'bw';
+                if (expColorSelect.value === 'color') expColorSelect.value = 'bw';
+            }
+            if (estLegalOpt) estLegalOpt.disabled = noLegal;
+            if (expLegalOpt) expLegalOpt.disabled = noLegal;
+            if (noLegal) {
+                if (estPaperSelect.value === 'legal') estPaperSelect.value = 'letter';
+                if (expPaperSelect.value === 'legal') expPaperSelect.value = 'letter';
+            }
+            estDuplexCheck.disabled = noDuplex;
+            if (noDuplex) {
+                estDuplexCheck.checked = false;
+                expDuplexCheck.checked = false;
+                expDuplexCheck.disabled = true;
+            }
+        }
 
         function fmtMoney(cents, currency) {
             return `${String(currency || 'cad').toUpperCase()} $${(Number(cents || 0) / 100).toFixed(2)}`;
@@ -422,8 +452,15 @@
                     totalCents = subtotalCents + taxCents;
                 }
             }
+            let remainderWaivedCents = 0;
+            if (voucher && totalCents > 0 && totalCents < 50) {
+                remainderWaivedCents = totalCents;
+                subtotalCents = 0;
+                taxCents = 0;
+                totalCents = 0;
+            }
             const ratePct = (rateBps / 100).toFixed(2).replace(/\.00$/, '');
-            return { rawBaseCents, discountCents, subtotalCents, taxCents, totalCents, taxLabel, ratePct };
+            return { rawBaseCents, discountCents, remainderWaivedCents, subtotalCents, taxCents, totalCents, taxLabel, ratePct };
         }
 
         function updatePriceEstimate() {
@@ -445,8 +482,9 @@
             const totalPages = currentUpload.numPages || 1;
             const rangeInfo = parseClientPageRange(expPageRange.value, totalPages);
             const numPages = rangeInfo.valid ? rangeInfo.pageCount : totalPages;
-            expDuplexCheck.disabled = numPages <= 1;
-            if (numPages <= 1) expDuplexCheck.checked = false;
+            const noDuplex = Boolean(printerCapabilities && printerCapabilities.duplexSupported === false);
+            expDuplexCheck.disabled = numPages <= 1 || noDuplex;
+            if (numPages <= 1 || noDuplex) expDuplexCheck.checked = false;
             const q = computeQuote(
                 numPages,
                 expCopiesInput.value,
@@ -460,6 +498,9 @@
             const parts = [];
             if (q.discountCents > 0 && appliedVoucher) {
                 parts.push(`Promo ${appliedVoucher.voucherCode}: -${fmtMoney(q.discountCents, activePricing.currency)}`);
+            }
+            if (q.remainderWaivedCents > 0) {
+                parts.push(`${fmtMoney(q.remainderWaivedCents, activePricing.currency)} remainder waived`);
             }
             parts.push(`Subtotal ${fmtMoney(q.subtotalCents, activePricing.currency)}`);
             parts.push(`${q.taxLabel} (${q.ratePct}%) ${fmtMoney(q.taxCents, activePricing.currency)}`);
@@ -480,9 +521,10 @@
             const totalPages = currentUpload ? (currentUpload.numPages || 1) : 1;
             const prefCopies = preferred && Number.isInteger(preferred.copies) && preferred.copies >= 1 && preferred.copies <= 99
                 ? String(preferred.copies) : '1';
-            const prefColor = preferred && preferred.isColor ? 'color' : 'bw';
-            const prefPaper = preferred && preferred.paperSize === 'legal' ? 'legal' : 'letter';
-            const prefDuplex = Boolean(preferred && preferred.isDuplex) && totalPages > 1;
+            const caps = printerCapabilities || {};
+            const prefColor = preferred && preferred.isColor && caps.colorSupported !== false ? 'color' : 'bw';
+            const prefPaper = preferred && preferred.paperSize === 'legal' && caps.legalSupported !== false ? 'legal' : 'letter';
+            const prefDuplex = Boolean(preferred && preferred.isDuplex) && totalPages > 1 && caps.duplexSupported !== false;
             expCopiesInput.value = prefCopies;
             expColorSelect.value = prefColor;
             expPaperSelect.value = prefPaper;
@@ -602,7 +644,10 @@
                     expVoucherStatus.className = 'hint message-error';
                 } else {
                     appliedVoucher = data;
-                    expVoucherStatus.textContent = `Applied ${data.voucherCode} (-${fmtMoney(data.discountCents, activePricing?.currency)})`;
+                    const waiveNote = Number(data.remainderWaivedCents) > 0
+                        ? ` · ${fmtMoney(data.remainderWaivedCents, activePricing?.currency)} remainder waived`
+                        : '';
+                    expVoucherStatus.textContent = `Applied ${data.voucherCode} (-${fmtMoney(data.discountCents, activePricing?.currency)})${waiveNote}`;
                     expVoucherStatus.className = 'hint message-success';
                 }
                 updateExpressQuote();
@@ -766,6 +811,12 @@
             try {
                 const resp = await fetch('/printer/status', { signal: controller.signal });
                 const data = await resp.json().catch(() => ({}));
+                if (data && data.capabilities) {
+                    printerCapabilities = data.capabilities;
+                    applyPrinterCapabilities(printerCapabilities);
+                    updatePriceEstimate();
+                    if (currentUpload) updateExpressQuote();
+                }
                 if (resp.ok && data.ready) {
                     const modeLabel = data.mode === 'simulate' ? 'Printer Ready (Demo Mode)' : 'Printer Online & Ready';
                     setPrinterPill('status-ok', modeLabel);
