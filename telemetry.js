@@ -25,54 +25,114 @@ function signTelemetryPayload(bodyStr, secret) {
 	return `sha256=${mac}`;
 }
 
-async function collectTelemetry({
-	checkPrinterReadyFn,
-	uploadsDir,
-	lowTonerPct = 15,
-	lowDiskPct = 10,
-} = {}) {
-	let printer;
-	try {
-		printer = await checkPrinterReadyFn();
-	} catch (err) {
-		printer = { ready: false, mode: 'unknown', error: err.message, reasons: [], fatalReasons: [] };
+function evaluateEngineSnapshot(name, rawPrinter, { lowTonerPct = 15, isPrimary = false } = {}) {
+	const enabled = rawPrinter?.enabled !== false;
+	const reasons = Array.isArray(rawPrinter?.reasons) ? rawPrinter.reasons.map(String) : [];
+	const fatalReasons = Array.isArray(rawPrinter?.fatalReasons) ? rawPrinter.fatalReasons.map(String) : [];
+	const markers = Array.isArray(rawPrinter?.markers) ? rawPrinter.markers : [];
+	const alerts = [];
+
+	if (!enabled) {
+		return {
+			engine: name,
+			enabled: false,
+			ready: false,
+			degraded: false,
+			mode: rawPrinter?.mode || 'disabled',
+			state: null,
+			reasons,
+			fatalReasons,
+			markers,
+			minMarkerLevel: null,
+			alerts,
+		};
 	}
 
-	const disk = getDiskUsage(uploadsDir || process.cwd());
-	const alerts = [];
-	const reasons = Array.isArray(printer?.reasons) ? printer.reasons.map(String) : [];
-	const fatalReasons = Array.isArray(printer?.fatalReasons) ? printer.fatalReasons.map(String) : [];
-	const markers = Array.isArray(printer?.markers) ? printer.markers : [];
-
-	if (!printer?.ready || printer?.state === 5) {
+	if (!rawPrinter?.ready || rawPrinter?.state === 5) {
 		alerts.push({
-			code: 'printer_offline',
-			severity: 'critical',
-			message: printer?.error || printer?.reason || 'Printer is not ready or stopped.',
+			code: isPrimary ? 'printer_offline' : `${name}_offline`,
+			engine: name,
+			severity: isPrimary ? 'critical' : 'warning',
+			message: rawPrinter?.error || rawPrinter?.reason || `${name} printer is not ready or stopped.`,
 		});
 	}
 
 	const hasJam = reasons.some((r) => /jam/i.test(r)) || fatalReasons.some((r) => /jam/i.test(r));
 	if (hasJam) {
 		alerts.push({
-			code: 'printer_jam',
-			severity: 'critical',
-			message: 'Printer reported a media jam.',
+			code: isPrimary ? 'printer_jam' : `${name}_jam`,
+			engine: name,
+			severity: isPrimary ? 'critical' : 'warning',
+			message: `${name} printer reported a media jam.`,
 		});
 	}
 
 	const lowMarkers = markers.filter((m) => typeof m.level === 'number' && m.level >= 0 && m.level <= lowTonerPct);
-	const reasonLowToner = reasons.some((r) => /(toner-low|toner-empty|marker-supply-low|marker-supply-empty)/i.test(r));
+	const reasonLowToner = reasons.some((r) => /(toner-low|toner-empty|media-empty|marker-supply-low|marker-supply-empty)/i.test(r));
 	if (lowMarkers.length > 0 || reasonLowToner) {
 		alerts.push({
-			code: 'low_toner',
-			severity: lowMarkers.some((m) => m.level <= 5) ? 'critical' : 'warning',
+			code: isPrimary ? 'low_toner' : `${name}_low_supply`,
+			engine: name,
+			severity: lowMarkers.some((m) => m.level <= 5) ? (isPrimary ? 'critical' : 'warning') : 'warning',
 			message: lowMarkers.length > 0
-				? `Low supply detected: ${lowMarkers.map((m) => `${m.name || 'marker'}=${m.level}%`).join(', ')}`
-				: 'Printer reported low toner/supply state reason.',
+				? `Low supply on ${name}: ${lowMarkers.map((m) => `${m.name || 'marker'}=${m.level}%`).join(', ')}`
+				: `${name} printer reported low/empty supply state reason.`,
 		});
 	}
 
+	return {
+		engine: name,
+		enabled: true,
+		ready: Boolean(rawPrinter?.ready),
+		degraded: alerts.length > 0,
+		mode: rawPrinter?.mode || 'unknown',
+		state: rawPrinter?.state ?? null,
+		reasons,
+		fatalReasons,
+		markers,
+		minMarkerLevel: typeof rawPrinter?.minMarkerLevel === 'number' ? rawPrinter.minMarkerLevel : null,
+		alerts,
+	};
+}
+
+async function collectTelemetry({
+	checkPrinterReadyFn,
+	checkAllEnginesReadyFn,
+	uploadsDir,
+	lowTonerPct = 15,
+	lowDiskPct = 10,
+} = {}) {
+	let rawEngines;
+	if (typeof checkAllEnginesReadyFn === 'function') {
+		try {
+			rawEngines = await checkAllEnginesReadyFn();
+		} catch (err) {
+			rawEngines = {
+				document: { enabled: true, ready: false, mode: 'unknown', error: err.message, reasons: [], fatalReasons: [] },
+				label: { enabled: false, ready: false, mode: 'disabled', reasons: [], fatalReasons: [] },
+				photo: { enabled: false, ready: false, mode: 'disabled', reasons: [], fatalReasons: [] },
+			};
+		}
+	} else {
+		let printer;
+		try {
+			printer = await checkPrinterReadyFn();
+		} catch (err) {
+			printer = { ready: false, mode: 'unknown', error: err.message, reasons: [], fatalReasons: [] };
+		}
+		rawEngines = {
+			document: { enabled: true, ...printer },
+			label: { enabled: false, ready: false, mode: 'disabled', reasons: [], fatalReasons: [] },
+			photo: { enabled: false, ready: false, mode: 'disabled', reasons: [], fatalReasons: [] },
+		};
+	}
+
+	const docSnap = evaluateEngineSnapshot('document', rawEngines.document, { lowTonerPct, isPrimary: true });
+	const labelSnap = evaluateEngineSnapshot('label', rawEngines.label, { lowTonerPct, isPrimary: false });
+	const photoSnap = evaluateEngineSnapshot('photo', rawEngines.photo, { lowTonerPct, isPrimary: false });
+
+	const disk = getDiskUsage(uploadsDir || process.cwd());
+	const alerts = [...docSnap.alerts, ...labelSnap.alerts, ...photoSnap.alerts];
 	if (typeof disk.freePct === 'number' && disk.freePct <= lowDiskPct) {
 		alerts.push({
 			code: 'low_disk',
@@ -81,20 +141,32 @@ async function collectTelemetry({
 		});
 	}
 
+	const degradedEngines = [docSnap, labelSnap, photoSnap]
+		.filter((e) => e.enabled && e.degraded)
+		.map((e) => e.engine);
+	const primaryOrDiskDegraded = docSnap.alerts.length > 0
+		|| alerts.some((a) => a.code === 'low_disk');
+
 	return {
 		ts: new Date().toISOString(),
-		status: alerts.length > 0 ? 'degraded' : 'ok',
+		status: primaryOrDiskDegraded ? 'degraded' : 'ok',
 		alerts,
+		degradedEngines,
 		uptimeSec: Math.round(process.uptime()),
 		disk,
 		printer: {
-			ready: Boolean(printer?.ready),
-			mode: printer?.mode || 'unknown',
-			state: printer?.state ?? null,
-			reasons,
-			fatalReasons,
-			markers,
-			minMarkerLevel: typeof printer?.minMarkerLevel === 'number' ? printer.minMarkerLevel : null,
+			ready: docSnap.ready,
+			mode: docSnap.mode,
+			state: docSnap.state,
+			reasons: docSnap.reasons,
+			fatalReasons: docSnap.fatalReasons,
+			markers: docSnap.markers,
+			minMarkerLevel: docSnap.minMarkerLevel,
+		},
+		engines: {
+			document: docSnap,
+			label: labelSnap,
+			photo: photoSnap,
 		},
 	};
 }

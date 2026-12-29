@@ -10,6 +10,11 @@ const IPP_OP_VALIDATE_JOB = 0x0004;
 const IPP_OP_GET_JOB_ATTRIBUTES = 0x0009;
 const IPP_OP_GET_PRINTER_ATTRIBUTES = 0x000b;
 
+const IPP_FINISHINGS_NONE = 3;
+const IPP_FINISHINGS_STAPLE = 4;
+const IPP_MEDIA_TYPE_CARDSTOCK = 'cardstock';
+const ENGINE_TYPES = new Set(['document', 'label', 'photo']);
+
 const IPP_JOB_STATES = {
 	3: 'pending',
 	4: 'pending-held',
@@ -217,7 +222,62 @@ function getPrinterConfig(env = process.env) {
 	const allowInsecureTls = env.PRINTER_ALLOW_INSECURE_TLS === 'true';
 	const explicitUri = String(env.PRINTER_URI || '').trim();
 	const uri = explicitUri || `${useTls ? 'ipps' : 'ipp'}://${ip}:${port}${ippPath.startsWith('/') ? ippPath : `/${ippPath}`}`;
-	return { mode, ip, port, ippPath, useTls, allowInsecureTls, uri };
+	const finishingEnabled = env.ENABLE_FINISHING === 'true';
+	return { mode, ip, port, ippPath, useTls, allowInsecureTls, uri, finishingEnabled };
+}
+
+function getEngineConfigs(env = process.env) {
+	const docCfg = getPrinterConfig(env);
+	const labelMode = String(env.LABEL_PRINTER_MODE || 'simulate').trim().toLowerCase();
+	const labelIp = String(env.LABEL_PRINTER_IP || '192.168.1.51').trim();
+	const rawLabelPort = parseInt(env.LABEL_PRINTER_PORT || '9100', 10);
+	const labelPort = Number.isFinite(rawLabelPort) && rawLabelPort > 0 && rawLabelPort <= 65535 ? rawLabelPort : 9100;
+	const labelDpi = String(env.LABEL_PRINTER_DPI || '203').trim() === '300' ? 300 : 203;
+
+	const photoMode = String(env.PHOTO_PRINTER_MODE || 'simulate').trim().toLowerCase();
+	const photoIp = String(env.PHOTO_PRINTER_IP || '192.168.1.52').trim();
+	const rawPhotoPort = parseInt(env.PHOTO_PRINTER_PORT || '631', 10);
+	const photoPort = Number.isFinite(rawPhotoPort) && rawPhotoPort > 0 && rawPhotoPort <= 65535 ? rawPhotoPort : 631;
+	const photoIppPath = String(env.PHOTO_PRINTER_IPP_PATH || '/ipp/print').trim() || '/ipp/print';
+	const photoUseTls = env.PHOTO_PRINTER_USE_TLS === 'true';
+	const photoUri = String(env.PHOTO_PRINTER_URI || '').trim()
+		|| `${photoUseTls ? 'ipps' : 'ipp'}://${photoIp}:${photoPort}${photoIppPath.startsWith('/') ? photoIppPath : `/${photoIppPath}`}`;
+
+	return {
+		document: {
+			engine: 'document',
+			enabled: true,
+			...docCfg,
+		},
+		label: {
+			engine: 'label',
+			enabled: env.ENABLE_LABEL_PRINTER === 'true',
+			mode: labelMode,
+			ip: labelIp,
+			port: labelPort,
+			dpi: labelDpi,
+		},
+		photo: {
+			engine: 'photo',
+			enabled: env.ENABLE_PHOTO_PRINTER === 'true',
+			mode: photoMode,
+			ip: photoIp,
+			port: photoPort,
+			ippPath: photoIppPath,
+			useTls: photoUseTls,
+			allowInsecureTls: env.PHOTO_PRINTER_ALLOW_INSECURE_TLS === 'true',
+			uri: photoUri,
+			sizesSupported: ['4x6', '5x7', '6x8'],
+		},
+	};
+}
+
+function getEngineConfig(engineType = 'document', env = process.env) {
+	const key = String(engineType || 'document').trim().toLowerCase();
+	if (!ENGINE_TYPES.has(key)) {
+		throw new Error(`Unsupported printer engine "${engineType}". Use document, label, or photo.`);
+	}
+	return getEngineConfigs(env)[key];
 }
 
 function sendIppHttpRequest(printerUri, bodyBuffer, { timeoutMs = 10000, allowInsecureTls = false } = {}) {
@@ -264,12 +324,104 @@ function sendIppHttpRequest(printerUri, bodyBuffer, { timeoutMs = 10000, allowIn
 
 function mapPrintOptionsToIpp(printOptions) {
 	const copies = Math.max(1, Math.min(99, parseInt(printOptions?.copies, 10) || 1));
-	const sides = printOptions?.duplex === 'DuplexNoTumble'
+	const explicitEdge = String(printOptions?.duplexEdge || '').trim().toLowerCase();
+	const sides = explicitEdge === 'long_edge' || explicitEdge === 'two-sided-long-edge'
 		? 'two-sided-long-edge'
-		: (printOptions?.duplex === 'DuplexTumble' ? 'two-sided-short-edge' : 'one-sided');
+		: (explicitEdge === 'short_edge' || explicitEdge === 'two-sided-short-edge'
+			? 'two-sided-short-edge'
+			: (printOptions?.duplex === 'DuplexNoTumble'
+				? 'two-sided-long-edge'
+				: (printOptions?.duplex === 'DuplexTumble' ? 'two-sided-short-edge' : 'one-sided')));
 	const media = printOptions?.paperSize === 'Legal' ? 'na_legal_8.5x14in' : 'na_letter_8.5x11in';
 	const colorMode = printOptions?.color === 'color' ? 'color' : 'monochrome';
-	return { copies, sides, media, colorMode };
+	const wantsCardstock = printOptions?.cardstock === true
+		|| String(printOptions?.mediaType || '').trim().toLowerCase() === IPP_MEDIA_TYPE_CARDSTOCK;
+	const mediaType = wantsCardstock ? IPP_MEDIA_TYPE_CARDSTOCK : null;
+	const wantsStaple = printOptions?.staple === true
+		|| String(printOptions?.finishing || '').trim().toLowerCase() === 'staple';
+	const finishing = wantsStaple ? IPP_FINISHINGS_STAPLE : null;
+	const rawOrient = String(printOptions?.orientation || '').trim().toLowerCase();
+	const orientationRequested = rawOrient === 'portrait' ? 3 : (rawOrient === 'landscape' ? 4 : null);
+	const rawScale = String(printOptions?.scaleMode || '').trim().toLowerCase();
+	const printScaling = rawScale === 'actual_size' || rawScale === 'actual' ? 'none' : (rawScale === 'fit' ? 'fit' : null);
+	return { copies, sides, media, colorMode, mediaType, finishing, orientationRequested, printScaling };
+}
+
+function buildDocumentJobAttrs(ippOpts, { includeFinishing = false } = {}) {
+	const jobAttrs = [
+		encodeAttr(TAG_INTEGER, 'copies', ippOpts.copies),
+		encodeAttr(TAG_KEYWORD, 'sides', ippOpts.sides),
+		encodeAttr(TAG_KEYWORD, 'media', ippOpts.media),
+		encodeAttr(TAG_KEYWORD, 'print-color-mode', ippOpts.colorMode),
+	];
+	if (includeFinishing) {
+		if (ippOpts.mediaType) {
+			jobAttrs.push(encodeAttr(TAG_KEYWORD, 'media-type', ippOpts.mediaType));
+		}
+		if (ippOpts.finishing !== null) {
+			jobAttrs.push(encodeAttr(TAG_ENUM, 'finishings', ippOpts.finishing));
+		}
+	}
+	if (ippOpts.orientationRequested !== null) {
+		jobAttrs.push(encodeAttr(TAG_ENUM, 'orientation-requested', ippOpts.orientationRequested));
+	}
+	if (ippOpts.printScaling) {
+		jobAttrs.push(encodeAttr(TAG_KEYWORD, 'print-scaling', ippOpts.printScaling));
+	}
+	return jobAttrs;
+}
+
+function buildZplLabelPayload(labelBuffer, { dpi = 203, widthIn = 4, heightIn = 6, copies = 1 } = {}) {
+	if (Buffer.isBuffer(labelBuffer)) {
+		const prefix = labelBuffer.subarray(0, 16).toString('ascii').trimStart();
+		if (prefix.startsWith('^XA')) {
+			return labelBuffer;
+		}
+	}
+	const safeDpi = Number(dpi) === 300 ? 300 : 203;
+	const pw = Math.round(Number(widthIn || 4) * safeDpi);
+	const ll = Math.round(Number(heightIn || 6) * safeDpi);
+	const safeCopies = Math.max(1, Math.min(99, parseInt(copies, 10) || 1));
+	const sizeBytes = Buffer.isBuffer(labelBuffer) ? labelBuffer.length : 0;
+	const zpl = [
+		'^XA',
+		`^PW${pw}`,
+		`^LL${ll}`,
+		`^PQ${safeCopies}`,
+		'^FO24,24^A0N,28,28^FDInkDrop Thermal Label^FS',
+		`^FO24,64^A0N,22,22^FDBytes:${sizeBytes} DPI:${safeDpi}^FS`,
+		'^XZ',
+	].join('\r\n') + '\r\n';
+	return Buffer.from(zpl, 'ascii');
+}
+
+function sendTcpRaw(host, port, payload, timeoutMs = 15000) {
+	return new Promise((resolve, reject) => {
+		const socket = net.createConnection({ host, port });
+		let settled = false;
+		socket.setTimeout(timeoutMs);
+		socket.on('timeout', () => {
+			if (!settled) {
+				settled = true;
+				socket.destroy(new Error(`TCP print timed out after ${timeoutMs}ms`));
+			}
+		});
+		socket.on('error', (err) => {
+			if (!settled) {
+				settled = true;
+				reject(err);
+			}
+		});
+		socket.on('connect', () => {
+			socket.end(payload);
+		});
+		socket.on('close', (hadError) => {
+			if (!settled && !hadError) {
+				settled = true;
+				resolve();
+			}
+		});
+	});
 }
 
 function buildPjlJob(pdfBuffer, printOptions) {
@@ -349,6 +501,8 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 			'document-format-supported',
 			'sides-supported',
 			'media-supported',
+			'media-type-supported',
+			'finishings-supported',
 			'color-supported',
 			'print-color-mode-supported',
 			'copies-supported',
@@ -379,6 +533,8 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 	const toArr = (v) => (Array.isArray(v) ? v : (v !== undefined && v !== null ? [v] : []));
 	const sidesSupported = toArr(p['sides-supported']).map(String);
 	const mediaSupported = toArr(p['media-supported']).map(String);
+	const mediaTypesSupported = toArr(p['media-type-supported']).map(String);
+	const finishingsSupported = toArr(p['finishings-supported']).map((v) => Number(v)).filter(Number.isFinite);
 	const colorModesSupported = toArr(p['print-color-mode-supported']).map(String);
 	const colorSupportedAttr = p['color-supported'];
 	const duplexSupported = sidesSupported.length === 0
@@ -388,12 +544,18 @@ async function checkPrinterReady(cfg = getPrinterConfig()) {
 	const colorSupported = colorSupportedAttr !== undefined
 		? Boolean(colorSupportedAttr)
 		: (colorModesSupported.length === 0 || colorModesSupported.some((m) => String(m).toLowerCase() === 'color'));
+	const cardstockSupported = mediaTypesSupported.some((t) => /cardstock|heavy|thick/i.test(t));
+	const stapleSupported = finishingsSupported.includes(IPP_FINISHINGS_STAPLE);
 	const capabilities = {
 		duplexSupported,
 		legalSupported,
 		colorSupported,
+		cardstockSupported,
+		stapleSupported,
 		sidesSupported,
 		mediaSupported,
+		mediaTypesSupported,
+		finishingsSupported,
 		colorModesSupported,
 	};
 	const rawMarkerLevels = toArr(p['marker-levels']).map((v) => Number(v));
@@ -473,12 +635,7 @@ async function sendPrintJob(pdfBuffer, { jobName = 'InkDrop Job', printOptions =
 			encodeAttr(TAG_NAME_WITHOUT_LANG, 'job-name', String(jobName).slice(0, 80)),
 			encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format', 'application/pdf'),
 		];
-		const jobAttrs = [
-			encodeAttr(TAG_INTEGER, 'copies', ippOpts.copies),
-			encodeAttr(TAG_KEYWORD, 'sides', ippOpts.sides),
-			encodeAttr(TAG_KEYWORD, 'media', ippOpts.media),
-			encodeAttr(TAG_KEYWORD, 'print-color-mode', ippOpts.colorMode),
-		];
+		const jobAttrs = buildDocumentJobAttrs(ippOpts, { includeFinishing: Boolean(cfg.finishingEnabled) });
 		const res = await sendIppWithFallback(
 			cfg.uri,
 			{
@@ -530,12 +687,7 @@ async function validatePrintJob({ jobName = 'InkDrop Job', printOptions = {} } =
 		encodeAttr(TAG_NAME_WITHOUT_LANG, 'job-name', String(jobName).slice(0, 80)),
 		encodeAttr(TAG_MIME_MEDIA_TYPE, 'document-format', 'application/pdf'),
 	];
-	const jobAttrs = [
-		encodeAttr(TAG_INTEGER, 'copies', ippOpts.copies),
-		encodeAttr(TAG_KEYWORD, 'sides', ippOpts.sides),
-		encodeAttr(TAG_KEYWORD, 'media', ippOpts.media),
-		encodeAttr(TAG_KEYWORD, 'print-color-mode', ippOpts.colorMode),
-	];
+	const jobAttrs = buildDocumentJobAttrs(ippOpts, { includeFinishing: Boolean(cfg.finishingEnabled) });
 	const res = await sendIppWithFallback(
 		cfg.uri,
 		{
@@ -621,11 +773,125 @@ async function getJobAttributes(jobId, cfg = getPrinterConfig()) {
 	};
 }
 
+async function checkEngineReady(engineType = 'document', cfgOverride = null) {
+	const key = String(engineType || 'document').trim().toLowerCase();
+	if (!ENGINE_TYPES.has(key)) {
+		return { ready: false, engine: key, enabled: false, mode: 'unknown', reason: `Unsupported engine: ${key}` };
+	}
+	const cfg = cfgOverride || getEngineConfig(key);
+	if (key === 'document') {
+		const res = await checkPrinterReady(cfg);
+		return { engine: 'document', enabled: true, ...res };
+	}
+	if (!cfg.enabled) {
+		const flag = key === 'label' ? 'ENABLE_LABEL_PRINTER' : 'ENABLE_PHOTO_PRINTER';
+		return {
+			engine: key,
+			enabled: false,
+			ready: false,
+			mode: cfg.mode || 'simulate',
+			reason: `${key} printer disabled (${flag}=false)`,
+		};
+	}
+	if (cfg.mode === 'simulate') {
+		return {
+			engine: key,
+			enabled: true,
+			ready: true,
+			mode: 'simulate',
+			simulated: true,
+			...(key === 'label' ? { dpi: cfg.dpi || 203 } : { sizesSupported: cfg.sizesSupported || ['4x6', '5x7', '6x8'] }),
+		};
+	}
+	if (key === 'label' && cfg.mode === 'zpl') {
+		const probe = await probeTcpPort(cfg.ip, cfg.port, 3000);
+		return {
+			engine: 'label',
+			enabled: true,
+			ready: probe.ok,
+			mode: 'zpl',
+			dpi: cfg.dpi || 203,
+			reason: probe.ok ? undefined : `Cannot reach ZPL label printer at ${cfg.ip}:${cfg.port} (${probe.error})`,
+		};
+	}
+	if (key === 'photo' && cfg.mode === 'ipp') {
+		const res = await checkPrinterReady(cfg);
+		return { engine: 'photo', enabled: true, ...res };
+	}
+	return {
+		engine: key,
+		enabled: true,
+		ready: false,
+		mode: cfg.mode,
+		reason: `Unsupported ${key} printer mode: ${cfg.mode}`,
+	};
+}
+
+async function checkAllEnginesReady(configs = getEngineConfigs()) {
+	const [document, label, photo] = await Promise.all([
+		checkEngineReady('document', configs.document).catch((err) => ({ engine: 'document', enabled: true, ready: false, mode: configs.document?.mode || 'unknown', error: err.message })),
+		checkEngineReady('label', configs.label).catch((err) => ({ engine: 'label', enabled: Boolean(configs.label?.enabled), ready: false, mode: configs.label?.mode || 'unknown', error: err.message })),
+		checkEngineReady('photo', configs.photo).catch((err) => ({ engine: 'photo', enabled: Boolean(configs.photo?.enabled), ready: false, mode: configs.photo?.mode || 'unknown', error: err.message })),
+	]);
+	return { document, label, photo };
+}
+
+async function sendEngineJob(engineType, payloadBuffer, opts = {}, cfgOverride = null) {
+	const key = String(engineType || 'document').trim().toLowerCase();
+	if (!ENGINE_TYPES.has(key)) {
+		throw new Error(`Unsupported printer engine "${engineType}". Use document, label, or photo.`);
+	}
+	const cfg = cfgOverride || getEngineConfig(key);
+	if (key === 'document') {
+		const res = await sendPrintJob(payloadBuffer, opts, cfg);
+		return { engine: 'document', ...res };
+	}
+	if (!cfg.enabled) {
+		const flag = key === 'label' ? 'ENABLE_LABEL_PRINTER' : 'ENABLE_PHOTO_PRINTER';
+		throw new Error(`${key} printer engine is disabled (${flag}=false).`);
+	}
+	if (cfg.mode === 'simulate') {
+		const simDelayMs = process.env.NODE_ENV === 'test' ? 10 : 600;
+		await new Promise((resolve) => setTimeout(resolve, simDelayMs));
+		return {
+			engine: key,
+			protocol: 'simulate',
+			simulated: true,
+			message: `Sent to simulated ${key} printer`,
+			printOptions: opts.printOptions || {},
+		};
+	}
+	if (key === 'label' && cfg.mode === 'zpl') {
+		const zplPayload = buildZplLabelPayload(payloadBuffer, {
+			dpi: opts.dpi || cfg.dpi || 203,
+			widthIn: opts.widthIn || 4,
+			heightIn: opts.heightIn || 6,
+			copies: opts.printOptions?.copies || 1,
+		});
+		await sendTcpRaw(cfg.ip, cfg.port, zplPayload, 15000);
+		return {
+			engine: 'label',
+			protocol: 'zpl-9100',
+			message: 'Sent to thermal label printer via ZPL/9100',
+			bytesSent: zplPayload.length,
+			printOptions: opts.printOptions || {},
+		};
+	}
+	if (key === 'photo' && cfg.mode === 'ipp') {
+		const res = await sendPrintJob(payloadBuffer, opts, cfg);
+		return { engine: 'photo', ...res };
+	}
+	throw new Error(`Unsupported ${key} printer mode: "${cfg.mode}".`);
+}
+
 module.exports = {
 	IPP_OP_PRINT_JOB,
 	IPP_OP_VALIDATE_JOB,
 	IPP_OP_GET_JOB_ATTRIBUTES,
 	IPP_OP_GET_PRINTER_ATTRIBUTES,
+	IPP_FINISHINGS_NONE,
+	IPP_FINISHINGS_STAPLE,
+	IPP_MEDIA_TYPE_CARDSTOCK,
 	IPP_JOB_STATES,
 	TAG_CHARSET,
 	TAG_NATURAL_LANGUAGE,
@@ -640,10 +906,17 @@ module.exports = {
 	buildIppRequest,
 	parseIppResponse,
 	buildPjlJob,
+	buildZplLabelPayload,
+	buildDocumentJobAttrs,
 	mapPrintOptionsToIpp,
 	getPrinterConfig,
+	getEngineConfigs,
+	getEngineConfig,
 	checkPrinterReady,
+	checkEngineReady,
+	checkAllEnginesReady,
 	validatePrintJob,
 	getJobAttributes,
 	sendPrintJob,
+	sendEngineJob,
 };
