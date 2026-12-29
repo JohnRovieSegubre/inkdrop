@@ -20,6 +20,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install qpdf
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qpdf
+
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
