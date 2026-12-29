@@ -264,18 +264,21 @@ describe('3-engine router, ZPL TCP mock, finishing, croppers & per-engine teleme
 		const ippOpts = mapPrintOptionsToIpp({
 			copies: 2,
 			paperSize: 'Letter',
-			duplexEdge: 'two-sided-short-edge',
+			duplexEdge: 'short_edge',
 			color: 'color',
 			cardstock: true,
 			staple: true,
 			orientation: 'landscape',
-			scaleMode: 'actual',
+			scaleMode: 'actual_size',
 		});
 		assert.equal(ippOpts.sides, 'two-sided-short-edge');
 		assert.equal(ippOpts.mediaType, IPP_MEDIA_TYPE_CARDSTOCK);
 		assert.equal(ippOpts.finishing, IPP_FINISHINGS_STAPLE);
 		assert.equal(ippOpts.orientationRequested, 4);
 		assert.equal(ippOpts.printScaling, 'none');
+		assert.equal(mapPrintOptionsToIpp({ duplexEdge: 'long_edge', scaleMode: 'fit' }).sides, 'two-sided-long-edge');
+		assert.equal(mapPrintOptionsToIpp({ duplexEdge: 'two-sided-short-edge', scaleMode: 'actual' }).sides, 'two-sided-short-edge');
+		assert.equal(mapPrintOptionsToIpp({ scaleMode: 'actual' }).printScaling, 'none');
 
 		const attrs = buildDocumentJobAttrs(ippOpts, { includeFinishing: true });
 		const joined = Buffer.concat(attrs);
@@ -349,7 +352,8 @@ describe('3-engine router, ZPL TCP mock, finishing, croppers & per-engine teleme
 
 	it('crops 8.5x11 PDF / PNG to 4x6 shipping label at 203 and 300 DPI', async () => {
 		const doc = await PDFDocument.create();
-		doc.addPage([612, 792]);
+		const page = doc.addPage([612, 792]);
+		page.drawRectangle({ x: 36, y: 360, width: 288, height: 396 });
 		const pdfBytes = Buffer.from(await doc.save());
 
 		const out203 = await cropShippingLabel(pdfBytes, { dpi: 203 });

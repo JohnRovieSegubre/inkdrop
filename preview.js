@@ -271,17 +271,20 @@ async function cropShippingLabel(pdfBuffer, { dpi = 203, sourcePngBuffer = null 
 			outPage.drawImage(embeddedImg, { x: 0, y: 0, width: pageW, height: pageH });
 		} else if (Buffer.isBuffer(pdfBuffer) && pdfBuffer.length > 0) {
 			const srcDoc = await PDFDocument.load(pdfBuffer);
-			const [srcPage] = await outDoc.embedPages([srcDoc.getPage(0)]);
-			const { width: sw, height: sh } = srcPage.size();
-			const scale = Math.min(pageW / sw, pageH / sh);
-			const dw = sw * scale;
-			const dh = sh * scale;
-			outPage.drawPage(srcPage, {
-				x: (pageW - dw) / 2,
-				y: (pageH - dh) / 2,
-				width: dw,
-				height: dh,
-			});
+			const srcFirstPage = srcDoc.getPage(0);
+			if (srcFirstPage.node.Contents()) {
+				const [srcPage] = await outDoc.embedPages([srcFirstPage]);
+				const { width: sw, height: sh } = srcPage.size();
+				const scale = Math.min(pageW / sw, pageH / sh);
+				const dw = sw * scale;
+				const dh = sh * scale;
+				outPage.drawPage(srcPage, {
+					x: (pageW - dw) / 2,
+					y: (pageH - dh) / 2,
+					width: dw,
+					height: dh,
+				});
+			}
 		} else {
 			throw new Error('cropShippingLabel requires either pdfBuffer or sourcePngBuffer.');
 		}

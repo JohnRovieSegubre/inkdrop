@@ -324,12 +324,14 @@ function sendIppHttpRequest(printerUri, bodyBuffer, { timeoutMs = 10000, allowIn
 
 function mapPrintOptionsToIpp(printOptions) {
 	const copies = Math.max(1, Math.min(99, parseInt(printOptions?.copies, 10) || 1));
-	const explicitEdge = printOptions?.duplexEdge;
-	const sides = explicitEdge === 'two-sided-long-edge' || explicitEdge === 'two-sided-short-edge'
-		? explicitEdge
-		: (printOptions?.duplex === 'DuplexNoTumble'
-			? 'two-sided-long-edge'
-			: (printOptions?.duplex === 'DuplexTumble' ? 'two-sided-short-edge' : 'one-sided'));
+	const explicitEdge = String(printOptions?.duplexEdge || '').trim().toLowerCase();
+	const sides = explicitEdge === 'long_edge' || explicitEdge === 'two-sided-long-edge'
+		? 'two-sided-long-edge'
+		: (explicitEdge === 'short_edge' || explicitEdge === 'two-sided-short-edge'
+			? 'two-sided-short-edge'
+			: (printOptions?.duplex === 'DuplexNoTumble'
+				? 'two-sided-long-edge'
+				: (printOptions?.duplex === 'DuplexTumble' ? 'two-sided-short-edge' : 'one-sided')));
 	const media = printOptions?.paperSize === 'Legal' ? 'na_legal_8.5x14in' : 'na_letter_8.5x11in';
 	const colorMode = printOptions?.color === 'color' ? 'color' : 'monochrome';
 	const wantsCardstock = printOptions?.cardstock === true
@@ -341,7 +343,7 @@ function mapPrintOptionsToIpp(printOptions) {
 	const rawOrient = String(printOptions?.orientation || '').trim().toLowerCase();
 	const orientationRequested = rawOrient === 'portrait' ? 3 : (rawOrient === 'landscape' ? 4 : null);
 	const rawScale = String(printOptions?.scaleMode || '').trim().toLowerCase();
-	const printScaling = rawScale === 'actual' ? 'none' : (rawScale === 'fit' ? 'fit' : null);
+	const printScaling = rawScale === 'actual_size' || rawScale === 'actual' ? 'none' : (rawScale === 'fit' ? 'fit' : null);
 	return { copies, sides, media, colorMode, mediaType, finishing, orientationRequested, printScaling };
 }
 
