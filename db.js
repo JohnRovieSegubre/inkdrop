@@ -39,7 +39,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			voucher_reservation_ref TEXT,
 			preview_token TEXT,
 			tier1_edits_json TEXT,
-			preferred_options_json TEXT
+			preferred_options_json TEXT,
+			encrypted INTEGER NOT NULL DEFAULT 0
 		);
 
 		CREATE TABLE IF NOT EXISTS stripe_events (
@@ -71,6 +72,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 	try { db.exec('ALTER TABLE jobs ADD COLUMN tier1_edits_json TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN preferred_options_json TEXT'); } catch (_) {}
 	try { db.exec('ALTER TABLE jobs ADD COLUMN voucher_reservation_ref TEXT'); } catch (_) {}
+	try { db.exec('ALTER TABLE jobs ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
 
 	function rowToJob(row) {
 		if (!row) return null;
@@ -99,6 +101,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		}
 		if (row.voucher_code) job.voucherCode = row.voucher_code;
 		if (row.voucher_reservation_ref) job.voucherReservationRef = row.voucher_reservation_ref;
+		if (row.encrypted) job.encrypted = true;
 		if (row.preview_token) job.previewToken = row.preview_token;
 		if (row.tier1_edits_json) {
 			try { job.tier1Edits = JSON.parse(row.tier1_edits_json); } catch (_) {}
@@ -115,13 +118,13 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			paid, payment_authorized, printed, paid_at, payment_intent_id,
 			payment_reference, pi_attempt, expired_unprinted, preauth_voided_at,
 			last_payment_event, print_options_json, amount_breakdown_json, voucher_code,
-			preview_token, tier1_edits_json, preferred_options_json, voucher_reservation_ref
+			preview_token, tier1_edits_json, preferred_options_json, voucher_reservation_ref, encrypted
 		) VALUES (
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?, ?
+			?, ?, ?, ?, ?
 		)
 		ON CONFLICT(print_code) DO UPDATE SET
 			filename = excluded.filename,
@@ -145,7 +148,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			preview_token = excluded.preview_token,
 			tier1_edits_json = excluded.tier1_edits_json,
 			preferred_options_json = excluded.preferred_options_json,
-			voucher_reservation_ref = excluded.voucher_reservation_ref
+			voucher_reservation_ref = excluded.voucher_reservation_ref,
+			encrypted = excluded.encrypted
 	`);
 
 	function upsertJob(code, job) {
@@ -153,7 +157,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			String(code),
 			String(job.filename || ''),
 			String(job.originalName || 'document.pdf'),
-			Number(job.numPages) || 1,
+			job.encrypted ? 0 : (Number(job.numPages) || 1),
 			job.isImage ? 1 : 0,
 			typeof job.createdAt === 'number' ? job.createdAt : Date.now(),
 			job.paid ? 1 : 0,
@@ -172,7 +176,8 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			job.previewToken ? String(job.previewToken) : null,
 			job.tier1Edits ? JSON.stringify(job.tier1Edits) : null,
 			job.preferredOptions ? JSON.stringify(job.preferredOptions) : null,
-			job.voucherReservationRef ? String(job.voucherReservationRef) : null
+			job.voucherReservationRef ? String(job.voucherReservationRef) : null,
+			job.encrypted ? 1 : 0
 		);
 	}
 
