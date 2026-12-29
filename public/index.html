@@ -102,6 +102,26 @@
             <span id="uploaded-filename" class="font-semibold text-dark"></span>
             &middot; Pages detected: <span id="pages-count" class="font-semibold text-dark"></span>
         </p>
+        <div class="job-file-actions">
+            <input
+                type="file"
+                id="replace-file-input"
+                accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,.heic,.heif"
+                hidden
+            />
+            <button type="button" id="replace-file-btn" class="btn btn-secondary btn-compact">Replace File</button>
+            <button type="button" id="purge-file-btn" class="btn btn-danger-outline btn-compact">Delete My File Now</button>
+        </div>
+        <p id="job-action-status" class="hint" role="status" aria-live="polite" hidden></p>
+        <div id="pdf-unlock-box" class="pdf-unlock-box" role="region" aria-label="Unlock password-protected PDF" hidden>
+            <p class="pdf-unlock-title">This PDF is password-protected</p>
+            <p class="hint">Your password is used once in memory to unlock this file for printing and is never saved, logged, or sent to any third party.</p>
+            <div class="pdf-unlock-row">
+                <input type="password" id="pdf-password-input" class="preview-input" placeholder="Enter PDF password" autocomplete="off" />
+                <button type="button" id="pdf-unlock-btn" class="btn btn-primary btn-compact">Unlock</button>
+            </div>
+            <p id="pdf-unlock-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
         <p id="expiry-hint" class="hint font-semibold"></p>
 
         <section id="express-checkout" class="express-checkout" aria-label="Phone-Only Express Checkout">
@@ -142,31 +162,46 @@
                     <span id="preview-page-label">Page 1 of 1</span>
                     <button type="button" id="next-page-btn" class="btn btn-secondary pager-btn" aria-label="Next page">&rarr;</button>
                 </div>
+                <div id="page-thumb-strip" class="page-thumb-strip" aria-label="Per-page selection and rotation" hidden></div>
             </div>
             <div class="tier1-row">
                 <button type="button" id="rotate-left-btn" class="btn btn-secondary tier1-btn">&#8634; Rotate Left</button>
                 <button type="button" id="rotate-right-btn" class="btn btn-secondary tier1-btn">&#8635; Rotate Right</button>
             </div>
-            <div class="preview-grid">
-                <label class="preview-field">Fit Mode
-                    <select id="exp-fit-mode" class="preview-input">
-                        <option value="fit">Fit to page (no crop)</option>
-                        <option value="fill">Fill page (may crop)</option>
-                    </select>
+            <div id="page-range-field" hidden>
+                <label class="preview-field">Page Range (e.g. All or 1-2, 4)
+                    <input type="text" id="exp-page-range" class="preview-input" value="All" placeholder="All" autocomplete="off" />
                 </label>
-                <label class="preview-field">Orientation
-                    <select id="exp-orientation" class="preview-input">
-                        <option value="auto">Auto</option>
-                        <option value="portrait">Portrait</option>
-                        <option value="landscape">Landscape</option>
-                    </select>
-                </label>
+                <p id="exp-page-range-error" class="hint message-error" hidden></p>
             </div>
-            <p id="crop-warning" class="crop-warning" role="alert" hidden>Fill mode may crop the edges of your photo or page.</p>
-            <label class="preview-field">Page Range (e.g. All or 1-2, 4)
-                <input type="text" id="exp-page-range" class="preview-input" value="All" placeholder="All" autocomplete="off" />
-            </label>
-            <p id="exp-page-range-error" class="hint message-error" hidden></p>
+            <details id="more-options-drawer" class="more-options-drawer">
+                <summary class="more-options-summary">More Print Options</summary>
+                <div class="more-options-body">
+                    <div class="preview-grid">
+                        <label class="preview-field">Scaling / Fit
+                            <select id="exp-fit-mode" class="preview-input">
+                                <option value="fit">Fit to page (no crop)</option>
+                                <option value="actual_size">Actual size (100%)</option>
+                                <option value="fill">Fill page (may crop)</option>
+                            </select>
+                        </label>
+                        <label class="preview-field">Orientation
+                            <select id="exp-orientation" class="preview-input">
+                                <option value="auto">Auto</option>
+                                <option value="portrait">Portrait</option>
+                                <option value="landscape">Landscape</option>
+                            </select>
+                        </label>
+                    </div>
+                    <label id="duplex-edge-field" class="preview-field" hidden>Double-Sided Flip Edge
+                        <select id="exp-duplex-edge" class="preview-input">
+                            <option value="long_edge">Flip on long edge (book)</option>
+                            <option value="short_edge">Flip on short edge (tablet)</option>
+                        </select>
+                    </label>
+                    <p id="crop-warning" class="crop-warning" role="alert" hidden>Fill mode may crop the edges of your photo or page.</p>
+                </div>
+            </details>
             <label class="preview-confirm-row">
                 <input type="checkbox" id="exp-preview-confirm" />
                 <span>Looks good &mdash; confirm layout before paying</span>
@@ -285,13 +320,163 @@
         const rotateRightBtn = document.getElementById('rotate-right-btn');
         const expFitMode = document.getElementById('exp-fit-mode');
         const expOrientation = document.getElementById('exp-orientation');
+        const expDuplexEdge = document.getElementById('exp-duplex-edge');
+        const duplexEdgeField = document.getElementById('duplex-edge-field');
         const cropWarning = document.getElementById('crop-warning');
+        const pageRangeField = document.getElementById('page-range-field');
         const expPageRange = document.getElementById('exp-page-range');
         const expPageRangeError = document.getElementById('exp-page-range-error');
+        const pageThumbStrip = document.getElementById('page-thumb-strip');
         const expPreviewConfirm = document.getElementById('exp-preview-confirm');
+        const replaceFileInput = document.getElementById('replace-file-input');
+        const replaceFileBtn = document.getElementById('replace-file-btn');
+        const purgeFileBtn = document.getElementById('purge-file-btn');
+        const jobActionStatus = document.getElementById('job-action-status');
+        const pdfUnlockBox = document.getElementById('pdf-unlock-box');
+        const pdfPasswordInput = document.getElementById('pdf-password-input');
+        const pdfUnlockBtn = document.getElementById('pdf-unlock-btn');
+        const pdfUnlockStatus = document.getElementById('pdf-unlock-status');
 
         let previewPageNum = 1;
         let previewRotationDeg = 0;
+        let pageRotations = {};
+
+        function compressPagesToRange(pages, totalPages) {
+            const total = Math.max(1, Number(totalPages) || 1);
+            const sorted = Array.from(new Set(pages)).filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
+            if (sorted.length === total) return 'All';
+            if (sorted.length === 0) return '';
+            const out = [];
+            let start = sorted[0];
+            let prev = sorted[0];
+            for (let i = 1; i < sorted.length; i += 1) {
+                if (sorted[i] === prev + 1) {
+                    prev = sorted[i];
+                } else {
+                    out.push(start === prev ? String(start) : `${start}-${prev}`);
+                    start = sorted[i];
+                    prev = sorted[i];
+                }
+            }
+            out.push(start === prev ? String(start) : `${start}-${prev}`);
+            return out.join(', ');
+        }
+
+        function getNormalizedPageRotations() {
+            const clean = {};
+            const total = currentUpload ? (currentUpload.numPages || 1) : 1;
+            Object.entries(pageRotations).forEach(([k, v]) => {
+                const p = Number(k);
+                const angle = Number(v) % 360;
+                if (Number.isInteger(p) && p >= 1 && p <= total && [90, 180, 270].includes(angle)) {
+                    clean[String(p)] = angle;
+                }
+            });
+            return clean;
+        }
+
+        function renderPageThumbnails(total, activePages) {
+            if (!pageThumbStrip) return;
+            if (!currentUpload || currentUpload.encrypted || total <= 1 || !currentUpload.previewToken) {
+                pageThumbStrip.hidden = true;
+                pageThumbStrip.textContent = '';
+                return;
+            }
+            pageThumbStrip.hidden = false;
+            pageThumbStrip.textContent = '';
+            const activeSet = new Set(activePages);
+            const maxThumbs = Math.min(total, 50);
+            for (let p = 1; p <= maxThumbs; p += 1) {
+                const card = document.createElement('div');
+                card.className = 'page-thumb-card';
+                if (p === previewPageNum) card.classList.add('is-active');
+                if (!activeSet.has(p)) card.classList.add('is-skipped');
+
+                const thumbBtn = document.createElement('button');
+                thumbBtn.type = 'button';
+                thumbBtn.className = 'page-thumb-btn';
+                thumbBtn.setAttribute('aria-label', `Preview page ${p}`);
+                const img = document.createElement('img');
+                const rot = (previewRotationDeg + (pageRotations[String(p)] || 0)) % 360;
+                const qs = new URLSearchParams({
+                    token: currentUpload.previewToken,
+                    rot: String(rot),
+                    scaleMode: expFitMode.value === 'actual_size' ? 'actual_size' : 'fit',
+                    orientation: expOrientation.value,
+                    paper: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
+                });
+                img.src = `/preview/${encodeURIComponent(currentUpload.printCode)}/${p}?${qs.toString()}`;
+                img.alt = `Page ${p}`;
+                if (expColorSelect.value !== 'color') img.style.filter = 'grayscale(1) contrast(1.06)';
+                thumbBtn.appendChild(img);
+                thumbBtn.addEventListener('click', () => {
+                    previewPageNum = p;
+                    refreshPaperPreview();
+                });
+
+                const label = document.createElement('span');
+                label.textContent = `P${p}`;
+
+                const actions = document.createElement('div');
+                actions.className = 'page-thumb-actions';
+
+                const rotBtn = document.createElement('button');
+                rotBtn.type = 'button';
+                rotBtn.className = 'page-thumb-mini';
+                rotBtn.textContent = '↻';
+                rotBtn.setAttribute('aria-label', `Rotate page ${p}`);
+                rotBtn.addEventListener('click', () => {
+                    const key = String(p);
+                    const nextAngle = ((pageRotations[key] || 0) + 90) % 360;
+                    if (nextAngle === 0) {
+                        delete pageRotations[key];
+                    } else {
+                        pageRotations[key] = nextAngle;
+                    }
+                    previewPageNum = p;
+                    refreshPaperPreview();
+                });
+
+                const toggleBtn = document.createElement('button');
+                toggleBtn.type = 'button';
+                const included = activeSet.has(p);
+                toggleBtn.className = included ? 'page-thumb-mini' : 'page-thumb-mini is-off';
+                toggleBtn.textContent = included ? '✓' : 'Skip';
+                toggleBtn.setAttribute('aria-label', included ? `Skip page ${p}` : `Include page ${p}`);
+                toggleBtn.addEventListener('click', () => {
+                    const current = parseClientPageRange(expPageRange.value, total);
+                    const nextSet = new Set(current.valid ? current.pages : Array.from({ length: total }, (_, i) => i + 1));
+                    if (nextSet.has(p)) {
+                        if (nextSet.size <= 1) return;
+                        nextSet.delete(p);
+                    } else {
+                        nextSet.add(p);
+                    }
+                    expPageRange.value = compressPagesToRange(Array.from(nextSet), total);
+                    updateExpressQuote();
+                    refreshPaperPreview();
+                });
+
+                actions.appendChild(rotBtn);
+                actions.appendChild(toggleBtn);
+                card.appendChild(thumbBtn);
+                card.appendChild(label);
+                card.appendChild(actions);
+                pageThumbStrip.appendChild(card);
+            }
+        }
+
+        function setJobActionStatus(text, cls) {
+            if (!text) {
+                jobActionStatus.hidden = true;
+                jobActionStatus.textContent = '';
+                jobActionStatus.className = 'hint';
+                return;
+            }
+            jobActionStatus.hidden = false;
+            jobActionStatus.textContent = text;
+            jobActionStatus.className = `hint ${cls || ''}`.trim();
+        }
 
         function parseClientPageRange(raw, totalPages) {
             const total = Math.max(1, Number(totalPages) || 1);
@@ -323,31 +508,44 @@
 
         function refreshPaperPreview() {
             if (!currentUpload) return;
-            const total = currentUpload.numPages || 1;
+            const total = Math.max(0, currentUpload.numPages || 0);
+            const isLocked = Boolean(currentUpload.encrypted);
+            pdfUnlockBox.hidden = !isLocked;
+            if (isLocked) {
+                pageRangeField.hidden = true;
+                duplexEdgeField.hidden = true;
+                pageThumbStrip.hidden = true;
+                expPayPrintBtn.disabled = true;
+                return;
+            }
+            const safeTotal = Math.max(1, total);
             const isLegal = expPaperSelect.value === 'legal';
             const orient = expOrientation.value;
             const isColor = expColorSelect.value === 'color';
-            const fit = expFitMode.value;
+            const fitVal = expFitMode.value;
+            const scaleMode = fitVal === 'actual_size' ? 'actual_size' : 'fit';
 
             paperSheet.classList.toggle('is-legal', isLegal);
             paperSheet.classList.toggle('is-landscape', orient === 'landscape');
             paperPreviewImg.classList.toggle('is-bw', !isColor);
-            paperPreviewImg.classList.toggle('is-fill', fit === 'fill');
-            cropWarning.hidden = fit !== 'fill';
+            paperPreviewImg.classList.toggle('is-fill', fitVal === 'fill');
+            cropWarning.hidden = fitVal !== 'fill';
+            pageRangeField.hidden = safeTotal <= 1;
 
-            const range = parseClientPageRange(expPageRange.value, total);
+            const range = parseClientPageRange(expPageRange.value, safeTotal);
             if (!range.valid) {
                 expPageRangeError.textContent = range.error;
                 expPageRangeError.hidden = false;
             } else {
                 expPageRangeError.hidden = true;
             }
-            const activePages = range.valid ? range.pages : Array.from({ length: total }, (_, i) => i + 1);
+            const activePages = range.valid ? range.pages : Array.from({ length: safeTotal }, (_, i) => i + 1);
             if (previewPageNum < 1) previewPageNum = 1;
-            if (previewPageNum > total) previewPageNum = total;
+            if (previewPageNum > safeTotal) previewPageNum = safeTotal;
 
             const showDuplex = expDuplexCheck.checked && activePages.length > 1;
             duplexBadge.hidden = !showDuplex;
+            duplexEdgeField.hidden = !showDuplex;
             if (showDuplex) {
                 const idx = Math.max(0, activePages.indexOf(previewPageNum));
                 const sheetNum = Math.floor(idx / 2) + 1;
@@ -356,20 +554,24 @@
                 duplexBadge.textContent = `${side} · Sheet ${sheetNum}/${totalSheets}`;
             }
 
-            previewPageLabel.textContent = `Page ${previewPageNum} of ${total}`;
+            previewPageLabel.textContent = `Page ${previewPageNum} of ${safeTotal}`;
             prevPageBtn.disabled = previewPageNum <= 1;
-            nextPageBtn.disabled = previewPageNum >= total;
+            nextPageBtn.disabled = previewPageNum >= safeTotal;
 
             if (currentUpload.previewToken) {
+                const effectiveRot = (previewRotationDeg + (pageRotations[String(previewPageNum)] || 0)) % 360;
                 const qs = new URLSearchParams({
                     token: currentUpload.previewToken,
-                    rot: String(previewRotationDeg),
-                    fit,
+                    rot: String(effectiveRot),
+                    fit: fitVal === 'fill' ? 'fill' : 'fit',
+                    scaleMode,
                     orient,
+                    orientation: orient,
                     paper: isLegal ? 'legal' : 'letter',
                 });
                 paperPreviewImg.src = `/preview/${encodeURIComponent(currentUpload.printCode)}/${previewPageNum}?${qs.toString()}`;
             }
+            renderPageThumbnails(safeTotal, activePages);
         }
 
         let maxUploadMb = 25;
@@ -542,14 +744,23 @@
             expReceiptLink.hidden = true;
             previewPageNum = 1;
             previewRotationDeg = 0;
+            pageRotations = {};
             expFitMode.value = 'fit';
             expOrientation.value = 'auto';
+            expDuplexEdge.value = 'long_edge';
+            duplexEdgeField.hidden = true;
             expPageRange.value = 'All';
             expPageRangeError.hidden = true;
+            pageRangeField.hidden = true;
             cropWarning.hidden = true;
             expPreviewConfirm.checked = false;
+            pdfPasswordInput.value = '';
+            pdfUnlockStatus.textContent = '';
+            pdfUnlockStatus.className = 'hint';
+            pdfUnlockBox.hidden = !(currentUpload && currentUpload.encrypted);
+            setJobActionStatus('', '');
             expPayPrintBtn.hidden = false;
-            expPayPrintBtn.disabled = false;
+            expPayPrintBtn.disabled = Boolean(currentUpload && currentUpload.encrypted);
         }
 
         function loadStripeSdk() {
@@ -662,6 +873,7 @@
         async function executeExpressPrint(paymentIntentId) {
             expMessage.textContent = 'Sending job to printer...';
             expMessage.className = 'message message-info';
+            const fitVal = expFitMode.value;
             const resp = await fetch('/print', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -672,6 +884,13 @@
                     isColor: expColorSelect.value === 'color',
                     paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
                     isDuplex: expDuplexCheck.checked,
+                    duplexEdge: expDuplexCheck.checked ? expDuplexEdge.value : 'long_edge',
+                    pageRange: expPageRange.value.trim() || 'all',
+                    rotationDeg: previewRotationDeg,
+                    pageRotations: getNormalizedPageRotations(),
+                    scaleMode: fitVal === 'actual_size' ? 'actual_size' : 'fit',
+                    fitMode: fitVal === 'fill' ? 'fill' : 'fit',
+                    orientation: expOrientation.value,
                 }),
             });
             const data = await resp.json().catch(() => ({}));
@@ -708,6 +927,7 @@
             expMessage.textContent = 'Preparing payment...';
             expMessage.className = 'message message-info';
             try {
+                const fitVal = expFitMode.value;
                 const piResp = await fetch('/create-payment-intent', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -717,9 +937,12 @@
                         isColor: expColorSelect.value === 'color',
                         paperSize: expPaperSelect.value === 'legal' ? 'legal' : 'letter',
                         isDuplex: expDuplexCheck.checked,
+                        duplexEdge: expDuplexCheck.checked ? expDuplexEdge.value : 'long_edge',
                         pageRange: expPageRange.value.trim() || 'all',
                         rotationDeg: previewRotationDeg,
-                        fitMode: expFitMode.value,
+                        pageRotations: getNormalizedPageRotations(),
+                        scaleMode: fitVal === 'actual_size' ? 'actual_size' : 'fit',
+                        fitMode: fitVal === 'fill' ? 'fill' : 'fit',
                         orientation: expOrientation.value,
                         previewConfirmed: expPreviewConfirm.checked,
                         voucherCode: appliedVoucher ? appliedVoucher.voucherCode : undefined,
@@ -952,7 +1175,8 @@
                 if (job && job.printCode) {
                     sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, JSON.stringify({
                         printCode: job.printCode,
-                        numPages: job.numPages || 1,
+                        numPages: job.numPages || 0,
+                        encrypted: Boolean(job.encrypted),
                         originalName: job.originalName || 'document.pdf',
                         previewToken: job.previewToken || null,
                         preferredOptions: job.preferredOptions || null,
@@ -976,14 +1200,15 @@
                 const remainingMins = saved.expiresAt ? Math.max(1, Math.ceil((saved.expiresAt - Date.now()) / 60000)) : jobTtlMinutes;
                 currentUpload = {
                     printCode: saved.printCode,
-                    numPages: saved.numPages || 1,
+                    numPages: saved.numPages || 0,
+                    encrypted: Boolean(saved.encrypted),
                     originalName: saved.originalName || 'document.pdf',
                     previewToken: saved.previewToken || null,
                     preferredOptions: saved.preferredOptions || null,
                 };
                 printCodeDisplay.textContent = currentUpload.printCode;
                 uploadedFilenameDisplay.textContent = currentUpload.originalName;
-                pagesCountDisplay.textContent = currentUpload.numPages ?? '—';
+                pagesCountDisplay.textContent = currentUpload.encrypted ? 'Locked PDF' : (currentUpload.numPages || '—');
                 if (Number.isInteger(currentUpload.numPages) && currentUpload.numPages > 0) {
                     estPagesInput.value = String(currentUpload.numPages);
                     updatePriceEstimate();
@@ -998,6 +1223,142 @@
                 clearActiveJobSession();
             }
         }
+
+        pdfUnlockBtn.addEventListener('click', async () => {
+            if (!currentUpload || !currentUpload.previewToken) return;
+            const password = pdfPasswordInput.value;
+            pdfPasswordInput.value = '';
+            if (!password) {
+                pdfUnlockStatus.textContent = 'Please enter the PDF password.';
+                pdfUnlockStatus.className = 'hint message-error';
+                return;
+            }
+            pdfUnlockBtn.disabled = true;
+            pdfUnlockStatus.textContent = 'Unlocking PDF in memory...';
+            pdfUnlockStatus.className = 'hint message-info';
+            try {
+                const resp = await fetch(`/job/${encodeURIComponent(currentUpload.printCode)}/unlock`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        previewToken: currentUpload.previewToken,
+                        password,
+                    }),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    if (data.errorCode === 'UNLOCK_RATE_LIMITED' || resp.status === 429) {
+                        pdfUnlockStatus.textContent = 'Too many attempts. Please wait before trying again.';
+                    } else if (data.errorCode === 'PDF_PASSWORD_INVALID') {
+                        pdfUnlockStatus.textContent = 'Incorrect PDF password. Please try again.';
+                    } else {
+                        pdfUnlockStatus.textContent = data.error || 'Could not unlock PDF.';
+                    }
+                    pdfUnlockStatus.className = 'hint message-error';
+                    return;
+                }
+                currentUpload.encrypted = false;
+                currentUpload.numPages = Number(data.numPages) || 1;
+                pagesCountDisplay.textContent = currentUpload.numPages;
+                estPagesInput.value = String(currentUpload.numPages);
+                saveActiveJobToSession(currentUpload);
+                pdfUnlockBox.hidden = true;
+                pdfUnlockStatus.textContent = '';
+                expPayPrintBtn.disabled = false;
+                updatePriceEstimate();
+                updateExpressQuote();
+                refreshPaperPreview();
+            } catch (_) {
+                pdfUnlockStatus.textContent = 'Could not reach server to unlock PDF.';
+                pdfUnlockStatus.className = 'hint message-error';
+            } finally {
+                pdfUnlockBtn.disabled = false;
+            }
+        });
+
+        replaceFileBtn.addEventListener('click', () => {
+            if (!currentUpload) return;
+            replaceFileInput.value = '';
+            replaceFileInput.click();
+        });
+
+        replaceFileInput.addEventListener('change', async () => {
+            if (!currentUpload || !currentUpload.previewToken) return;
+            const file = replaceFileInput.files[0];
+            if (!file) return;
+            if (file.size === 0 || file.size > maxUploadMb * 1024 * 1024) {
+                setJobActionStatus(`File must be between 1 byte and ${maxUploadMb} MB.`, 'message-error');
+                return;
+            }
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('previewToken', currentUpload.previewToken);
+            replaceFileBtn.disabled = true;
+            setJobActionStatus('Replacing file...', 'message-info');
+            try {
+                const resp = await fetch(`/job/${encodeURIComponent(currentUpload.printCode)}/replace`, {
+                    method: 'POST',
+                    headers: { 'X-Preview-Token': currentUpload.previewToken },
+                    body: formData,
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    setJobActionStatus(data.error || 'Could not replace file.', 'message-error');
+                    return;
+                }
+                currentUpload.numPages = data.encrypted ? 0 : (Number(data.numPages) || 1);
+                currentUpload.encrypted = Boolean(data.encrypted);
+                currentUpload.originalName = data.originalName || file.name;
+                uploadedFilenameDisplay.textContent = currentUpload.originalName;
+                pagesCountDisplay.textContent = currentUpload.encrypted ? 'Locked PDF' : currentUpload.numPages;
+                saveActiveJobToSession(currentUpload);
+                resetExpressState(currentUpload.preferredOptions);
+                updateExpressQuote();
+                refreshPaperPreview();
+                setJobActionStatus('File replaced. Print options reset.', 'message-success');
+            } catch (_) {
+                setJobActionStatus('Could not replace file. Try again.', 'message-error');
+            } finally {
+                replaceFileBtn.disabled = false;
+            }
+        });
+
+        purgeFileBtn.addEventListener('click', async () => {
+            if (!currentUpload || !currentUpload.previewToken) return;
+            const confirmed = window.confirm('Deletes your uploaded file and temporary previews from this kiosk immediately. This cannot be undone.');
+            if (!confirmed) return;
+            purgeFileBtn.disabled = true;
+            setJobActionStatus('Deleting file...', 'message-info');
+            try {
+                const resp = await fetch(`/job/${encodeURIComponent(currentUpload.printCode)}`, {
+                    method: 'DELETE',
+                    headers: { 'X-Preview-Token': currentUpload.previewToken },
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    setJobActionStatus(
+                        data.errorCode === 'JOB_PAID_OR_PRINTING'
+                            ? 'Cannot delete while payment is authorized or job is printing.'
+                            : (data.error || 'Could not delete file.'),
+                        'message-error'
+                    );
+                    return;
+                }
+                clearExpiryCountdown();
+                clearActiveJobSession();
+                currentUpload = null;
+                resetExpressState();
+                uploadForm.reset();
+                messageArea.textContent = 'Your file and temporary previews were deleted.';
+                messageArea.className = 'message message-success';
+                resultContainer.hidden = true;
+                uploadContainer.hidden = false;
+            } catch (_) {
+                setJobActionStatus('Could not delete file. Try again.', 'message-error');
+            } finally {
+                purgeFileBtn.disabled = false;
+            }
+        });
 
         startPrinterPolling();
         restoreActiveJobFromSession();
@@ -1068,17 +1429,20 @@
                     paperSize: estPaperSelect.value === 'legal' ? 'legal' : 'letter',
                     isDuplex: estDuplexCheck.checked,
                 };
+                const resolvedCode = result.printCode || result.code;
+                const isEncrypted = Boolean(result.encrypted);
                 currentUpload = {
-                    printCode: result.printCode,
-                    numPages: result.numPages || 1,
+                    printCode: resolvedCode,
+                    numPages: isEncrypted ? 0 : (result.numPages || 1),
+                    encrypted: isEncrypted,
                     originalName: result.originalName || file.name,
                     previewToken: result.previewToken || null,
                     preferredOptions,
                 };
-                printCodeDisplay.textContent = result.printCode;
+                printCodeDisplay.textContent = resolvedCode;
                 uploadedFilenameDisplay.textContent = currentUpload.originalName;
-                pagesCountDisplay.textContent = result.numPages ?? '—';
-                if (Number.isInteger(result.numPages) && result.numPages > 0) {
+                pagesCountDisplay.textContent = isEncrypted ? 'Locked PDF' : (result.numPages ?? '—');
+                if (!isEncrypted && Number.isInteger(result.numPages) && result.numPages > 0) {
                     estPagesInput.value = String(result.numPages);
                     updatePriceEstimate();
                 }

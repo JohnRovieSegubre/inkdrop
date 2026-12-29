@@ -1190,59 +1190,128 @@ body.admin-body {
   }
 }
 
-/* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
-.office-guide {
+/* --- Wave 1 Print Controls (additive, layout-neutral) --- */
+.job-file-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.pdf-unlock-box {
   text-align: left;
   background: var(--amber-50);
   border: 1px solid var(--orange-100);
   border-radius: 10px;
-  padding: 0.9rem;
+  padding: 0.85rem;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
 }
-.office-guide-title {
-  font-size: 0.95rem;
+.pdf-unlock-title {
+  font-size: 0.92rem;
   font-weight: 700;
   color: var(--amber-700);
 }
-.office-guide-list {
-  margin: 0;
-  padding-left: 1.15rem;
-  font-size: 0.84rem;
-  color: var(--gray-700);
+.pdf-unlock-row {
   display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.5rem;
+  align-items: stretch;
 }
-.receipt-qr-card {
+.pdf-unlock-row .preview-input {
+  flex: 1;
+}
+.page-thumb-strip {
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+  width: 100%;
+  padding: 0.35rem 0.1rem;
+  -webkit-overflow-scrolling: touch;
+}
+.page-thumb-card {
+  flex: 0 0 78px;
+  background: var(--white);
+  border: 1px solid var(--gray-300);
+  border-radius: 8px;
+  padding: 0.35rem;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.6rem;
-  padding: 0.85rem;
-  border-radius: 0.5rem;
-  background-color: var(--gray-50);
-  border: 1px solid var(--gray-200);
+  gap: 0.3rem;
+  font-size: 0.72rem;
+  color: var(--gray-700);
 }
-.receipt-qr-box {
-  width: 132px;
-  height: 132px;
-  background-color: var(--white);
+.page-thumb-card.is-active {
+  border-color: var(--brand-orange);
+  box-shadow: 0 0 0 2px rgba(255, 107, 0, 0.22);
+}
+.page-thumb-card.is-skipped {
+  opacity: 0.5;
+  background: var(--gray-100);
+}
+.page-thumb-btn {
+  width: 100%;
+  padding: 0;
   border: 1px solid var(--gray-200);
-  border-radius: 0.375rem;
-  padding: 0.3rem;
+  border-radius: 4px;
+  background: var(--white);
+  cursor: pointer;
+  overflow: hidden;
+  aspect-ratio: 8.5 / 11;
   display: flex;
   align-items: center;
   justify-content: center;
 }
-.receipt-qr-box svg {
+.page-thumb-btn img {
   width: 100%;
   height: 100%;
+  object-fit: cover;
   display: block;
 }
-.receipt-link-btn {
-  text-decoration: none;
+.page-thumb-actions {
+  display: flex;
+  width: 100%;
+  gap: 0.2rem;
+}
+.page-thumb-mini {
+  flex: 1;
+  min-height: 26px;
+  padding: 0.1rem 0.2rem;
+  border-radius: 4px;
+  border: 1px solid var(--gray-300);
+  background: var(--gray-50);
+  color: var(--gray-700);
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.page-thumb-mini.is-off {
+  background: var(--red-50);
+  color: var(--red-700);
+  border-color: #fecaca;
+}
+.more-options-drawer {
+  border: 1px solid var(--gray-200);
+  border-radius: 8px;
+  background: var(--white);
+  padding: 0.5rem 0.7rem;
+}
+.more-options-summary {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--gray-800);
+  cursor: pointer;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.more-options-body {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
 }
 
 /* --- PR #7 UX Bug Fixes: Office-to-PDF Guide & Kiosk Receipt QR --- */
