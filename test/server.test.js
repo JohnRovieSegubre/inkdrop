@@ -2200,4 +2200,103 @@ describe('Wave 1 Print Controls backend (contract v2)', () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it('forwards scaleMode, orientation, and guarded duplexEdge from POST /print to mapPrintOptionsToIpp', async () => {
+		const { PDFDocument } = require('pdf-lib');
+		const { mapPrintOptionsToIpp } = require('../printer');
+
+		const origLog = console.log;
+		const capturedOptions = [];
+		console.log = (...args) => {
+			if (typeof args[0] === 'string' && args[0].includes('[Printer:simulate]') && args[args.length - 1] && typeof args[args.length - 1] === 'object') {
+				capturedOptions.push(args[args.length - 1]);
+			}
+			origLog(...args);
+		};
+
+		try {
+			const doc2 = await PDFDocument.create();
+			doc2.addPage([612, 792]);
+			doc2.addPage([612, 792]);
+			const twoPageBytes = await doc2.save();
+
+			const fd = new FormData();
+			fd.append('file', new Blob([twoPageBytes], { type: 'application/pdf' }), 'duplex.pdf');
+			const up = await (await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd })).json();
+
+			const piRes = await fetch(`${baseUrl}/create-payment-intent`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					printCode: up.printCode,
+					copies: 1,
+					isColor: false,
+					paperSize: 'letter',
+					isDuplex: true,
+					duplexEdge: 'short_edge',
+					scaleMode: 'actual_size',
+					orientation: 'landscape',
+				}),
+			});
+			assert.equal(piRes.status, 200);
+			const pi = await piRes.json();
+
+			const printRes = await fetch(`${baseUrl}/print`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					printCode: up.printCode,
+					paymentIntentId: pi.paymentIntentId,
+					scaleMode: 'actual_size',
+					orientation: 'landscape',
+					duplexEdge: 'short_edge',
+				}),
+			});
+			assert.equal(printRes.status, 200);
+			assert.equal(capturedOptions.length, 1);
+			assert.equal(capturedOptions[0].scaleMode, 'actual_size');
+			assert.equal(capturedOptions[0].orientation, 'landscape');
+			assert.equal(capturedOptions[0].duplexEdge, 'short_edge');
+
+			const ippMulti = mapPrintOptionsToIpp(capturedOptions[0]);
+			assert.equal(ippMulti.printScaling, 'none');
+			assert.equal(ippMulti.orientationRequested, 4);
+			assert.equal(ippMulti.sides, 'two-sided-short-edge');
+
+			// Single-page print must never force two-sided sides in mapPrintOptionsToIpp
+			const doc1 = await PDFDocument.create();
+			doc1.addPage([612, 792]);
+			const fd1 = new FormData();
+			fd1.append('file', new Blob([await doc1.save()], { type: 'application/pdf' }), 'single.pdf');
+			const up1 = await (await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd1 })).json();
+			const pi1 = await (await fetch(`${baseUrl}/create-payment-intent`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					printCode: up1.printCode,
+					copies: 1,
+					isColor: false,
+					paperSize: 'letter',
+					isDuplex: true,
+					duplexEdge: 'short_edge',
+					scaleMode: 'fit',
+					orientation: 'portrait',
+				}),
+			})).json();
+			const p1Res = await fetch(`${baseUrl}/print`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ printCode: up1.printCode, paymentIntentId: pi1.paymentIntentId }),
+			});
+			assert.equal(p1Res.status, 200);
+			assert.equal(capturedOptions.length, 2);
+			assert.equal(capturedOptions[1].duplexEdge, undefined);
+			const ippSingle = mapPrintOptionsToIpp(capturedOptions[1]);
+			assert.equal(ippSingle.sides, 'one-sided');
+			assert.equal(ippSingle.printScaling, 'fit');
+			assert.equal(ippSingle.orientationRequested, 3);
+		} finally {
+			console.log = origLog;
+		}
+	});
 });
