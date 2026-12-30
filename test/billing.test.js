@@ -67,15 +67,16 @@ test('calculateSkuAmountCents prices 4x6 thermal label with GST and COGS', () =>
 	assert.equal(res.rawSubtotalCents, 398);
 	assert.equal(res.taxCents, 20);
 	assert.equal(res.totalCents, 418);
-	assert.equal(res.estimatedCogsCents, 10);
+	assert.equal(res.estimatedCogsCents, 12);
 	assert.equal(res.lineItems.length, 1);
 });
 
 test('calculateSkuAmountCents supports passport_id and cardstock/staple add-ons', () => {
 	const photo = calculateSkuAmountCents({ sku: 'passport_id', quantity: 1 }, BASE_CFG);
 	assert.equal(photo.engine, 'photo');
-	assert.equal(photo.rawSubtotalCents, 1299);
-	assert.equal(photo.totalCents, 1364);
+	assert.equal(photo.rawSubtotalCents, 1499);
+	assert.equal(photo.estimatedCogsCents, 29);
+	assert.equal(photo.totalCents, 1574);
 
 	const docWithAddOns = calculateSkuAmountCents({
 		sku: 'doc_standard',
@@ -85,7 +86,7 @@ test('calculateSkuAmountCents supports passport_id and cardstock/staple add-ons'
 			{ sku: 'staple', quantity: 1 },
 		],
 	}, BASE_CFG);
-	assert.equal(docWithAddOns.rawSubtotalCents, 109 + 100 + 25);
+	assert.equal(docWithAddOns.rawSubtotalCents, 109 + 150 + 50);
 	assert.equal(docWithAddOns.lineItems.length, 3);
 	assert.equal(docWithAddOns.estimatedCogsCents, 4 + 36 + 2);
 });
@@ -94,17 +95,21 @@ test('calculateSkuAmountCents auto-waives 1-49c remainder on partial SKU voucher
 	const res = calculateSkuAmountCents({
 		sku: 'photo_4x6',
 		quantity: 1,
-		voucher: { code: 'TRY60', type: 'fixed', value: 60 },
+		voucher: { code: 'TRY110', type: 'fixed', value: 110 },
 	}, BASE_CFG);
-	assert.equal(res.rawSubtotalCents, 99);
-	assert.equal(res.discountCents, 60);
+	assert.equal(res.rawSubtotalCents, 149);
+	assert.equal(res.discountCents, 110);
 	assert.equal(res.remainderWaivedCents, 41);
 	assert.equal(res.totalCents, 0);
 	assert.equal(res.freeVoucher, true);
 });
 
-test('calculateSkuAmountCents rejects unknown SKUs and estimateSkuCogsCents returns 0 for unknown', () => {
+test('calculateSkuAmountCents rejects unknown SKUs and add-ons and estimateSkuCogsCents returns 0 for unknown', () => {
 	assert.throws(() => calculateSkuAmountCents({ sku: 'poster_a0' }, BASE_CFG), /Unknown billing SKU/);
+	assert.throws(
+		() => calculateSkuAmountCents({ sku: 'doc_standard', addOns: [{ sku: 'foil_gold', quantity: 1 }] }, BASE_CFG),
+		/Unknown billing add-on SKU/
+	);
 	assert.equal(estimateSkuCogsCents('poster_a0', 3), 0);
 	assert.equal(estimateSkuCogsCents('label_4x6', 3), 3 * SKU_CATALOG.label_4x6.cogsCents);
 });
