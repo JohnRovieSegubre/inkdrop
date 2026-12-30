@@ -26,7 +26,25 @@ const sharp = require('sharp');
 const { getPrinterConfig, checkPrinterReady, validatePrintJob, sendPrintJob } = require('./printer');
 const { createStore } = require('./db');
 const { parsePromoVouchers, formatPaymentReference, calculateAmountCents: computeAmountCents } = require('./lib/billing');
-const { sanitizeOriginalName, hasPdfMagicBytes, hasHeifMagicBytes, isHeifMimeOrExt, OFFICE_DOC_EXTS, isImageFile } = require('./lib/edgeStorage');
+const {
+	sanitizeOriginalName,
+	hasPdfMagicBytes,
+	hasHeifMagicBytes,
+	isHeifMimeOrExt,
+	isTiffMimeOrExt,
+	LIBREOFFICE_EXTS,
+	UNSUPPORTED_OFFICE_EXTS,
+	RASTER_IMAGE_EXTS,
+	isImageFile,
+} = require('./lib/edgeStorage');
+const {
+	ConversionError,
+	convertTextToPdf,
+	convertDelimitedToPdf,
+	convertMarkdownToPdf,
+	convertTiffToPdf,
+	convertOfficeToPdf,
+} = require('./lib/converters');
 const { renderReceiptHtml } = require('./lib/receiptTemplate');
 const { securityHeadersMiddleware, requireAdminOrLocalhost } = require('./middleware/auth');
 const { createRateLimiter } = require('./middleware/rateLimit');
@@ -518,6 +536,114 @@ async function convertImageToPdf(imageBuffer, paperSize = 'letter') {
 	});
 
 	return await pdfDoc.save();
+}
+
+// Shared upload normalizer: validates magic bytes and converts supported formats to normalized PDF
+async function normalizeUploadedFileToPdf(file) {
+	const buffer = file.buffer;
+	const mimetype = String(file.mimetype || '').toLowerCase().split(';')[0].trim();
+	const ext = path.extname(String(file.originalname || '')).toLowerCase();
+
+	const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
+	const looksLikeTiff = isTiffMimeOrExt(mimetype, ext);
+	const looksLikeHeif = isHeifMimeOrExt(mimetype, ext);
+	const looksLikeImage = !looksLikeTiff && (
+		isImageFile(mimetype)
+		|| looksLikeHeif
+		|| (mimetype === 'application/octet-stream' && RASTER_IMAGE_EXTS.has(ext))
+	);
+
+	if (looksLikePdf) {
+		if (!hasPdfMagicBytes(buffer)) {
+			throw new ConversionError('Invalid PDF file header. Please upload a valid PDF document.', {
+				statusCode: 400,
+				errorCode: 'INVALID_FILE_HEADER',
+			});
+		}
+		let numPages;
+		let isEncryptedPdf = false;
+		try {
+			const pdfDoc = await PDFDocument.load(buffer);
+			numPages = pdfDoc.getPageCount();
+		} catch (pdfErr) {
+			if (/encrypt/i.test(String(pdfErr?.message || ''))) {
+				numPages = 0;
+				isEncryptedPdf = true;
+			} else {
+				throw pdfErr;
+			}
+		}
+		if (!isEncryptedPdf && (!Number.isInteger(numPages) || numPages < 1)) {
+			throw new ConversionError('This PDF contains no printable pages.', {
+				statusCode: 400,
+				errorCode: 'INVALID_FILE_HEADER',
+			});
+		}
+		return { pdfBuffer: buffer, numPages, isImage: false, isEncryptedPdf };
+	}
+
+	if (looksLikeTiff) {
+		const { pdfBuffer, numPages } = await convertTiffToPdf(buffer);
+		return { pdfBuffer, numPages, isImage: true, isEncryptedPdf: false };
+	}
+
+	if (looksLikeImage) {
+		if (looksLikeHeif && !hasHeifMagicBytes(buffer)) {
+			throw new ConversionError('Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.', {
+				statusCode: 400,
+				errorCode: 'INVALID_FILE_HEADER',
+			});
+		}
+		try {
+			const pdfBuffer = Buffer.from(await convertImageToPdf(buffer));
+			return { pdfBuffer, numPages: 1, isImage: true, isEncryptedPdf: false };
+		} catch (imgErr) {
+			if (looksLikeHeif) {
+				throw new ConversionError(
+					'This HEIC/HEIF photo uses a codec not yet available on this server. On iPhone, share or save it as JPG or PDF and re-upload.',
+					{ statusCode: 415, errorCode: 'HEIF_CODEC_UNAVAILABLE' }
+				);
+			}
+			throw imgErr;
+		}
+	}
+
+	if (ext === '.csv' || (!ext && mimetype === 'text/csv')) {
+		const { pdfBuffer, numPages } = await convertDelimitedToPdf(buffer, { delimiter: ',' });
+		return { pdfBuffer, numPages, isImage: false, isEncryptedPdf: false };
+	}
+
+	if (ext === '.tsv' || (!ext && mimetype === 'text/tab-separated-values')) {
+		const { pdfBuffer, numPages } = await convertDelimitedToPdf(buffer, { delimiter: '\t' });
+		return { pdfBuffer, numPages, isImage: false, isEncryptedPdf: false };
+	}
+
+	if (ext === '.md' || (!ext && (mimetype === 'text/markdown' || mimetype === 'text/x-markdown'))) {
+		const { pdfBuffer, numPages } = await convertMarkdownToPdf(buffer);
+		return { pdfBuffer, numPages, isImage: false, isEncryptedPdf: false };
+	}
+
+	if (ext === '.txt' || (!ext && mimetype === 'text/plain')) {
+		const { pdfBuffer, numPages } = await convertTextToPdf(buffer);
+		return { pdfBuffer, numPages, isImage: false, isEncryptedPdf: false };
+	}
+
+	if (LIBREOFFICE_EXTS.has(ext)) {
+		const { pdfBuffer, numPages } = await convertOfficeToPdf(buffer, ext);
+		return { pdfBuffer, numPages, isImage: false, isEncryptedPdf: false };
+	}
+
+	if (UNSUPPORTED_OFFICE_EXTS.has(ext)) {
+		throw new ConversionError(
+			'Apple iWork files (.pages, .numbers, .key) are not converted directly. Please export as PDF and re-upload.',
+			{ statusCode: 400, errorCode: 'UNSUPPORTED_OFFICE_FORMAT' }
+		);
+	}
+
+	throw new ConversionError(
+		'Unsupported file type. Upload a PDF, image (JPG, PNG, WebP, GIF, BMP, HEIC, TIFF), Office doc (DOCX, DOC, XLSX, XLS, PPTX, PPT, ODT, ODS, ODP, RTF), or text file (TXT, CSV, TSV, MD).',
+		{ statusCode: 400, errorCode: 'UNSUPPORTED_FILE_TYPE' }
+	);
 }
 
 // Helper: re-fit an image-generated PDF onto the requested paper size (e.g., Legal)
@@ -1151,58 +1277,7 @@ app.post('/upload', (req, res, next) => {
 
 	let writtenFilePath = null;
 	try {
-		let pdfBuffer;
-		let numPages;
-		let isImage = false;
-		let isEncryptedPdf = false;
-		const mimetype = String(req.file.mimetype || '').toLowerCase();
-		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
-		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
-		const looksLikeHeif = isHeifMimeOrExt(mimetype, ext);
-		const looksLikeImage = isImageFile(mimetype) || looksLikeHeif || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'].includes(ext));
-
-		if (looksLikePdf) {
-			if (!hasPdfMagicBytes(req.file.buffer)) {
-				return res.status(400).json({ error: 'Invalid PDF file header. Please upload a valid PDF document.' });
-			}
-			pdfBuffer = req.file.buffer;
-			try {
-				const pdfDoc = await PDFDocument.load(pdfBuffer);
-				numPages = pdfDoc.getPageCount();
-			} catch (pdfErr) {
-				if (/encrypt/i.test(String(pdfErr?.message || ''))) {
-					numPages = 0;
-					isEncryptedPdf = true;
-				} else {
-					throw pdfErr;
-				}
-			}
-			if (!isEncryptedPdf && (!Number.isInteger(numPages) || numPages < 1)) {
-				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
-			}
-		} else if (looksLikeImage) {
-			if (looksLikeHeif && !hasHeifMagicBytes(req.file.buffer)) {
-				return res.status(400).json({ error: 'Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.' });
-			}
-			isImage = true;
-			try {
-				pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
-			} catch (imgErr) {
-				if (looksLikeHeif) {
-					return res.status(415).json({
-						error: 'This HEIC/HEIF photo uses a codec not yet available on this server. On iPhone, share or save it as JPG or PDF and re-upload.',
-					});
-				}
-				throw imgErr;
-			}
-			numPages = 1;
-		} else if (OFFICE_DOC_EXTS.has(ext)) {
-			return res.status(400).json({
-				error: 'Office documents (.docx, .xlsx, .pptx, etc.) are not converted directly to protect your layout from font shifts. Please save/export as PDF and re-upload.',
-			});
-		} else {
-			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC).' });
-		}
+		const { pdfBuffer, numPages, isImage, isEncryptedPdf } = await normalizeUploadedFileToPdf(req.file);
 
 		const codes = readCodes();
 		const printCode = generateUniquePrintCode(codes);
@@ -1255,8 +1330,11 @@ app.post('/upload', (req, res, next) => {
 		if (writtenFilePath) {
 			try { if (fs.existsSync(writtenFilePath)) fs.unlinkSync(writtenFilePath); } catch (_) {}
 		}
-		console.error('Error processing upload:', err);
-		res.status(500).json({ error: 'Failed to process file. Is it a valid PDF or image?' });
+		if (err instanceof ConversionError) {
+			return res.status(err.statusCode).json({ error: err.message, errorCode: err.errorCode });
+		}
+		console.error('Error processing upload:', err?.message || 'conversion failed');
+		return res.status(500).json({ error: 'Failed to process file. Ensure it is a valid, uncorrupted document or image.' });
 	}
 });
 
@@ -1378,49 +1456,7 @@ app.post('/job/:code/replace', (req, res, next) => {
 
 	let newFilePath = null;
 	try {
-		let pdfBuffer;
-		let numPages;
-		let isImage = false;
-		let isEncryptedPdf = false;
-		const mimetype = String(req.file.mimetype || '').toLowerCase();
-		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
-		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
-		const looksLikeHeif = isHeifMimeOrExt(mimetype, ext);
-		const looksLikeImage = isImageFile(mimetype) || looksLikeHeif || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'].includes(ext));
-
-		if (looksLikePdf) {
-			if (!hasPdfMagicBytes(req.file.buffer)) {
-				return res.status(400).json({ error: 'Invalid PDF file header. Please upload a valid PDF document.' });
-			}
-			pdfBuffer = req.file.buffer;
-			try {
-				const pdfDoc = await PDFDocument.load(pdfBuffer);
-				numPages = pdfDoc.getPageCount();
-			} catch (pdfErr) {
-				if (/encrypt/i.test(String(pdfErr?.message || ''))) {
-					numPages = 0;
-					isEncryptedPdf = true;
-				} else {
-					throw pdfErr;
-				}
-			}
-			if (!isEncryptedPdf && (!Number.isInteger(numPages) || numPages < 1)) {
-				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
-			}
-		} else if (looksLikeImage) {
-			if (looksLikeHeif && !hasHeifMagicBytes(req.file.buffer)) {
-				return res.status(400).json({ error: 'Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.' });
-			}
-			isImage = true;
-			pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
-			numPages = 1;
-		} else if (OFFICE_DOC_EXTS.has(ext)) {
-			return res.status(400).json({
-				error: 'Office documents (.docx, .xlsx, .pptx, etc.) are not converted directly to protect your layout from font shifts. Please save/export as PDF and re-upload.',
-			});
-		} else {
-			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC).' });
-		}
+		const { pdfBuffer, numPages, isImage, isEncryptedPdf } = await normalizeUploadedFileToPdf(req.file);
 
 		// Re-check mutation guard after async processing
 		const latestCodes = readCodes();
@@ -1466,7 +1502,10 @@ app.post('/job/:code/replace', (req, res, next) => {
 		if (newFilePath) {
 			try { if (fs.existsSync(newFilePath)) fs.unlinkSync(newFilePath); } catch (_) {}
 		}
-		console.error('Error replacing file:', err.message);
+		if (err instanceof ConversionError) {
+			return res.status(err.statusCode).json({ error: err.message, errorCode: err.errorCode });
+		}
+		console.error('Error replacing file:', err?.message || 'conversion failed');
 		return res.status(500).json({ error: 'Failed to replace file.' });
 	}
 });
