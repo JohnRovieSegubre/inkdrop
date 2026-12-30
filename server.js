@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
 
 const projectEnv = path.join(__dirname, '.env');
 if (fs.existsSync(projectEnv)) {
@@ -1067,18 +1067,46 @@ function isJobBlockedFromMutation(printCode, job) {
 
 function decryptPdfBufferInMemory(srcPath, password) {
 	return new Promise((resolve, reject) => {
-		execFile(
-			'qpdf',
-			['--decrypt', `--password=${password}`, srcPath, '-'],
-			{ encoding: 'buffer', timeout: 10000, maxBuffer: Math.max(MAX_UPLOAD_MB, 30) * 1024 * 1024 },
-			(err, stdout) => {
-				if (err) return reject(new Error('PDF_PASSWORD_INVALID'));
-				if (!stdout || !stdout.length || !hasPdfMagicBytes(stdout)) {
-					return reject(new Error('PDF_PASSWORD_INVALID'));
-				}
-				return resolve(stdout);
+		if (typeof password !== 'string' || !password || /[\r\n]/.test(password)) {
+			return reject(new Error('PDF_PASSWORD_INVALID'));
+		}
+		const maxBytes = Math.max(MAX_UPLOAD_MB, 30) * 1024 * 1024;
+		const child = spawn('qpdf', ['--decrypt', '--password-file=-', srcPath, '-'], {
+			stdio: ['pipe', 'pipe', 'ignore'],
+		});
+		const chunks = [];
+		let totalBytes = 0;
+		let settled = false;
+		const finish = (err, buf) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if (err) return reject(err);
+			return resolve(buf);
+		};
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			finish(new Error('PDF_PASSWORD_INVALID'));
+		}, 10000);
+		child.stdout.on('data', (chunk) => {
+			totalBytes += chunk.length;
+			if (totalBytes > maxBytes) {
+				child.kill('SIGKILL');
+				return finish(new Error('PDF_PASSWORD_INVALID'));
 			}
-		);
+			chunks.push(chunk);
+		});
+		child.stdin.on('error', () => {});
+		child.on('error', () => finish(new Error('PDF_PASSWORD_INVALID')));
+		child.on('close', (code) => {
+			if (code !== 0) return finish(new Error('PDF_PASSWORD_INVALID'));
+			const out = Buffer.concat(chunks);
+			if (!out.length || !hasPdfMagicBytes(out)) {
+				return finish(new Error('PDF_PASSWORD_INVALID'));
+			}
+			return finish(null, out);
+		});
+		child.stdin.end(`${password}\n`);
 	});
 }
 
@@ -1848,6 +1876,8 @@ app.post('/create-payment-intent', async (req, res) => {
 				paperSize,
 				isDuplex: String(effectiveDuplex),
 				duplexEdge,
+				scaleMode,
+				orientation,
 				subtotalCents: String(subtotalCents),
 				taxCents: String(taxCents),
 				totalCents: String(totalCents),
@@ -1962,10 +1992,17 @@ app.post('/print', async (req, res) => {
 
 		const { copies = '1', isColor = 'false', paperSize = 'letter', isDuplex = 'false' } = metadata;
 
+		const duplexActive = isDuplex === 'true' && job.numPages > 1;
+		const duplexEdge = normalizeDuplexEdge(job.tier1Edits?.duplexEdge || metadata.duplexEdge);
+		const scaleMode = normalizeScaleMode(job.tier1Edits?.scaleMode || metadata.scaleMode, job.tier1Edits?.fitMode);
+		const orientation = normalizeOrientation(job.tier1Edits?.orientation || metadata.orientation);
 		const printOptions = {
 			copies: parseInt(copies, 10) || 1,
 			paperSize: paperSize === 'legal' ? 'Legal' : 'Letter',
-			duplex: isDuplex === 'true' && job.numPages > 1 ? ((job.tier1Edits?.duplexEdge === 'short_edge' || metadata.duplexEdge === 'short_edge') ? 'DuplexTumble' : 'DuplexNoTumble') : 'None',
+			duplex: duplexActive ? (duplexEdge === 'short_edge' ? 'DuplexTumble' : 'DuplexNoTumble') : 'None',
+			...(duplexActive ? { duplexEdge } : {}),
+			scaleMode,
+			orientation,
 			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
 
