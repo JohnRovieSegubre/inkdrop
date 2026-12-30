@@ -25,14 +25,14 @@
         <form id="upload-form" class="stack-lg">
             <div>
                 <label for="file-input" class="label">
-                    Choose a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC)
+                    Choose a document or image (PDF, Word/Excel/PowerPoint, ODT/RTF, TXT/CSV/MD, JPG/PNG/HEIC/TIFF)
                     <span id="max-size-hint" class="hint-muted"></span>
                 </label>
                 <input
                     type="file"
                     id="file-input"
                     name="file"
-                    accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,.heic,.heif"
+                    accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,image/tiff,.heic,.heif,.tif,.tiff,.txt,.csv,.tsv,.md,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.odt,.ods,.odp,.rtf"
                     required
                     class="file-input"
                 />
@@ -43,14 +43,12 @@
         </form>
         <div id="message-area" class="message"></div>
         <div id="office-guide-box" class="office-guide" role="alert" hidden>
-            <p class="office-guide-title">Office file detected — export as PDF first</p>
-            <p class="hint">We require PDF or images so your fonts and page breaks never shift at the printer:</p>
+            <p class="office-guide-title">Apple iWork file detected — export as PDF first</p>
+            <p class="hint">PDF, Word, Excel, PowerPoint, OpenDocument, RTF, text, and images are converted automatically. For Apple iWork files, export as PDF:</p>
             <ul class="office-guide-list">
-                <li><strong>Microsoft Word:</strong> File &rarr; Save As / Print &rarr; <em>Save as PDF</em></li>
-                <li><strong>Google Docs:</strong> File &rarr; Download &rarr; <em>PDF Document (.pdf)</em></li>
-                <li><strong>Apple Pages:</strong> Share / File &rarr; Export To &rarr; <em>PDF</em></li>
+                <li><strong>Apple Pages / Numbers / Keynote:</strong> Share / File &rarr; Export To &rarr; <em>PDF</em></li>
             </ul>
-            <button type="button" id="office-retry-btn" class="btn btn-secondary btn-full">Choose PDF Instead</button>
+            <button type="button" id="office-retry-btn" class="btn btn-secondary btn-full">Choose Supported File</button>
         </div>
         <section id="pricing-preview" class="pricing-preview" aria-label="Estimate print price" hidden>
             <div class="pricing-preview-head">
@@ -106,7 +104,7 @@
             <input
                 type="file"
                 id="replace-file-input"
-                accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,.heic,.heif"
+                accept=".pdf,image/jpeg,image/png,image/gif,image/bmp,image/webp,image/heic,image/heif,image/tiff,.heic,.heif,.tif,.tiff,.txt,.csv,.tsv,.md,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.odt,.ods,.odp,.rtf"
                 hidden
             />
             <button type="button" id="replace-file-btn" class="btn btn-secondary btn-compact">Replace File</button>
@@ -267,7 +265,7 @@
         const estBreakdownEl = document.getElementById('est-breakdown');
         const officeGuideBox = document.getElementById('office-guide-box');
         const officeRetryBtn = document.getElementById('office-retry-btn');
-        const OFFICE_EXT_RE = /\.(docx?|xlsx?|pptx?|odt|rtf|pages|numbers|key)$/i;
+        const OFFICE_EXT_RE = /\.(pages|numbers|key)$/i;
 
         // Phase 2 LibreOffice conversion (.docx/.pptx/.odt/.rtf) will be gated behind True-to-Paper Preview confirmation.
         // Explicitly skipped for now: .pages, .html, raw .xlsx.

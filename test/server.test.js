@@ -950,6 +950,7 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		const spoofBody = await spoofRes.json();
 		assert.match(spoofBody.error, /HEIC\/HEIF/i);
 
+		// Corrupt/truncated DOCX container is rejected cleanly with 400
 		const docxForm = new FormData();
 		docxForm.append(
 			'file',
@@ -961,7 +962,15 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		const docxRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: docxForm });
 		assert.equal(docxRes.status, 400);
 		const docxBody = await docxRes.json();
-		assert.match(docxBody.error, /PDF/i);
+		assert.equal(docxBody.errorCode, 'INVALID_FILE_HEADER');
+
+		// Unsupported Apple iWork (.pages) returns export-as-PDF guidance
+		const pagesForm = new FormData();
+		pagesForm.append('file', new Blob([Buffer.from('dummy')], { type: 'application/octet-stream' }), 'resume.pages');
+		const pagesRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: pagesForm });
+		assert.equal(pagesRes.status, 400);
+		const pagesBody = await pagesRes.json();
+		assert.match(pagesBody.error, /PDF/i);
 
 		// Valid HEIC header either converts (if libheif+HEVC installed) or fails gracefully with 415 (never 500)
 		const realHdrForm = new FormData();
