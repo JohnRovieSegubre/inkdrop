@@ -7,6 +7,8 @@
 - **Serialize writes:** Fan out read-only search/review in parallel, but keep file edits single-owner per branch.
 - **Return contract:** Require `<200 words`, exact `file:line` citations, and a clear verdict/next step—no raw log dumps.
 - **Security:** Keep fast/cheap scouts (`swarm_scout`) strictly read-only; never delegate secrets, credentials, or untrusted write/shell actions.
+- **No silent handoffs:** Any task handoff, blocker, contract mismatch, or review reply on an active Agent Bus thread must wake the recipient (`wake: true` / `agent_wake`); reserve `wake: false` strictly for passive hold/sync checkpoints.
+- **Merge closes the loop:** Whoever squash-merges a PR closes both the review task and the parent requester task (no orphaned `pending_review` tickets) and sends one wrap-up ping to `main-update` with the merged SHA and wave status.
 
 ## Ponytail — Smallest Complete Change
 - Read callers, tests, and config before editing so changes fit existing conventions.
