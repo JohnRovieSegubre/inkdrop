@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 
 const projectEnv = path.join(__dirname, '.env');
 if (fs.existsSync(projectEnv)) {
@@ -319,6 +320,9 @@ const upload = multer({
 const PREVIEW_RATE_WINDOW_MS = 15 * 60 * 1000;
 const lookupLimiter = createRateLimiter(parseInt(process.env.LOOKUP_RATE_LIMIT || '20', 10) || 20);
 const previewLimiter = createRateLimiter(parseInt(process.env.PREVIEW_RATE_LIMIT || '60', 10) || 60, PREVIEW_RATE_WINDOW_MS);
+const unlockIpLimiter = createRateLimiter(20, 15 * 60 * 1000);
+const unlockJobLimiter = createRateLimiter(5, 15 * 60 * 1000);
+const replaceLimiter = createRateLimiter(20, 15 * 60 * 1000);
 const uploadLimiter = createRateLimiter(parseInt(process.env.UPLOAD_RATE_LIMIT || '30', 10) || 30);
 const paymentLimiter = createRateLimiter(parseInt(process.env.PAYMENT_RATE_LIMIT || '20', 10) || 20);
 const adminLimiter = createRateLimiter(parseInt(process.env.ADMIN_RATE_LIMIT || '30', 10) || 30);
@@ -362,6 +366,9 @@ function unlinkJobFile(job, reason = 'ttl_expired') {
 function cleanupExpiredJobs() {
 	lookupLimiter.prune();
 	previewLimiter.prune();
+	unlockIpLimiter.prune();
+	unlockJobLimiter.prune();
+	replaceLimiter.prune();
 	uploadLimiter.prune();
 	paymentLimiter.prune();
 	adminLimiter.prune();
@@ -987,6 +994,112 @@ app.get('/config', (req, res) => {
 });
 
 // POST /upload -> store file, count pages, return printCode & numPages (no payment)
+// Wave 1 Print Controls helpers (locked API contract v2)
+function normalizeScaleMode(raw, legacyFitMode) {
+	const v = String(raw ?? legacyFitMode ?? '').trim().toLowerCase();
+	return v === 'actual_size' ? 'actual_size' : 'fit';
+}
+
+function normalizeDuplexEdge(raw) {
+	return String(raw ?? '').trim().toLowerCase() === 'short_edge' ? 'short_edge' : 'long_edge';
+}
+
+function validatePageRotations(raw, totalPages) {
+	if (raw === undefined || raw === null || raw === '') {
+		return { valid: true, normalized: {} };
+	}
+	if (typeof raw !== 'object' || Array.isArray(raw)) {
+		return { valid: false, error: 'pageRotations must be a plain object mapping page numbers to 0, 90, 180, or 270.' };
+	}
+	const proto = Object.getPrototypeOf(raw);
+	if (proto !== Object.prototype && proto !== null) {
+		return { valid: false, error: 'pageRotations must be a plain object.' };
+	}
+	const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+	const allowedAngles = new Set([0, 90, 180, 270]);
+	const total = Math.max(1, Number(totalPages) || 1);
+	const normalized = {};
+	for (const key of Object.getOwnPropertyNames(raw)) {
+		if (forbidden.has(key)) {
+			return { valid: false, error: 'Invalid pageRotations key.' };
+		}
+		if (!/^[1-9]\d*$/.test(key)) {
+			return { valid: false, error: `Invalid page number "${key}" in pageRotations.` };
+		}
+		const pageNum = Number(key);
+		if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > total) {
+			return { valid: false, error: `Page ${key} in pageRotations is out of range (1-${total}).` };
+		}
+		const angle = raw[key];
+		if (typeof angle !== 'number' || !Number.isInteger(angle) || !allowedAngles.has(angle)) {
+			return { valid: false, error: `Rotation angle for page ${key} must be 0, 90, 180, or 270.` };
+		}
+		if (angle !== 0) normalized[key] = angle;
+	}
+	return { valid: true, normalized };
+}
+
+function buildStripeIdempotencyKey({ code, copies, isColor, paperSize, isDuplex, duplexEdge, totalCents, piAttempt, tier1Edits }) {
+	const digest = crypto
+		.createHash('sha256')
+		.update(JSON.stringify({
+			pageRange: tier1Edits?.pageRange || 'all',
+			rotationDeg: tier1Edits?.rotationDeg || 0,
+			pageRotations: tier1Edits?.pageRotations || {},
+			scaleMode: tier1Edits?.scaleMode || 'fit',
+			orientation: tier1Edits?.orientation || 'auto',
+			duplexEdge: duplexEdge || 'long_edge',
+		}))
+		.digest('hex')
+		.slice(0, 12);
+	return `inkdrop:${code}:${copies}:${isColor}:${paperSize}:${isDuplex}:${totalCents}:${piAttempt}:${digest}`.slice(0, 255);
+}
+
+function getMutatingPreviewToken(req) {
+	const headerTok = String(req.headers['x-preview-token'] || req.headers['x-inkdrop-preview-token'] || '').trim();
+	const bodyTok = String(req.body?.previewToken || '').trim();
+	return headerTok || bodyTok;
+}
+
+function isJobBlockedFromMutation(printCode, job) {
+	return Boolean(job?.paid || job?.paymentAuthorized || store.isPrintLocked(printCode));
+}
+
+function decryptPdfBufferInMemory(srcPath, password) {
+	return new Promise((resolve, reject) => {
+		execFile(
+			'qpdf',
+			['--decrypt', `--password=${password}`, srcPath, '-'],
+			{ encoding: 'buffer', timeout: 10000, maxBuffer: Math.max(MAX_UPLOAD_MB, 30) * 1024 * 1024 },
+			(err, stdout) => {
+				if (err) return reject(new Error('PDF_PASSWORD_INVALID'));
+				if (!stdout || !stdout.length || !hasPdfMagicBytes(stdout)) {
+					return reject(new Error('PDF_PASSWORD_INVALID'));
+				}
+				return resolve(stdout);
+			}
+		);
+	});
+}
+
+async function applyPerPageRotationsToPdf(pdfBuffer, pageRotations, selectedPages) {
+	if (!pageRotations || typeof pageRotations !== 'object' || Object.keys(pageRotations).length === 0) {
+		return pdfBuffer;
+	}
+	const { degrees } = require('pdf-lib');
+	const doc = await PDFDocument.load(pdfBuffer);
+	const pages = doc.getPages();
+	for (let i = 0; i < pages.length; i += 1) {
+		const origPageNum = Array.isArray(selectedPages) ? selectedPages[i] : (i + 1);
+		const delta = Number(pageRotations[String(origPageNum)] || 0);
+		if (delta) {
+			const current = pages[i].getRotation().angle || 0;
+			pages[i].setRotation(degrees((current + delta) % 360));
+		}
+	}
+	return Buffer.from(await doc.save());
+}
+
 app.post('/upload', (req, res, next) => {
 	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
 	if (uploadLimiter.isLimited(clientIp)) {
@@ -1013,6 +1126,7 @@ app.post('/upload', (req, res, next) => {
 		let pdfBuffer;
 		let numPages;
 		let isImage = false;
+		let isEncryptedPdf = false;
 		const mimetype = String(req.file.mimetype || '').toLowerCase();
 		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
 		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
@@ -1029,13 +1143,13 @@ app.post('/upload', (req, res, next) => {
 				numPages = pdfDoc.getPageCount();
 			} catch (pdfErr) {
 				if (/encrypt/i.test(String(pdfErr?.message || ''))) {
-					return res.status(400).json({
-						error: 'This PDF is password-protected or encrypted. Please export an unlocked copy and re-upload.',
-					});
+					numPages = 0;
+					isEncryptedPdf = true;
+				} else {
+					throw pdfErr;
 				}
-				throw pdfErr;
 			}
-			if (!Number.isInteger(numPages) || numPages < 1) {
+			if (!isEncryptedPdf && (!Number.isInteger(numPages) || numPages < 1)) {
 				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
 			}
 		} else if (looksLikeImage) {
@@ -1095,6 +1209,7 @@ app.post('/upload', (req, res, next) => {
 			originalName,
 			numPages,
 			isImage,
+			...(isEncryptedPdf ? { encrypted: true } : {}),
 			previewToken,
 			...(preferredOptions ? { preferredOptions } : {}),
 			createdAt: Date.now(),
@@ -1107,7 +1222,7 @@ app.post('/upload', (req, res, next) => {
 			mock: MOCK_PAYMENTS,
 		});
 
-		res.json({ printCode, numPages, originalName, isImage, previewToken });
+		res.json({ printCode, numPages, originalName, isImage, encrypted: isEncryptedPdf, previewToken });
 	} catch (err) {
 		if (writtenFilePath) {
 			try { if (fs.existsSync(writtenFilePath)) fs.unlinkSync(writtenFilePath); } catch (_) {}
@@ -1117,6 +1232,252 @@ app.post('/upload', (req, res, next) => {
 	}
 });
 
+
+// POST /job/:code/unlock -> in-memory password unlock (never logs/persists password)
+app.post('/job/:code/unlock', async (req, res) => {
+	const rawCode = String(req.params.code || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Invalid print code.' });
+	}
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (unlockIpLimiter.isLimited(clientIp) || unlockJobLimiter.isLimited(rawCode)) {
+		return res.status(429).json({
+			error: 'Too many unlock attempts. Please wait before trying again.',
+			errorCode: 'UNLOCK_RATE_LIMITED',
+		});
+	}
+
+	const codes = readCodes();
+	const job = codes[rawCode];
+	if (!job) {
+		return res.status(404).json({ error: 'Print job not found or expired.' });
+	}
+	const providedToken = getMutatingPreviewToken(req);
+	if (!timingSafeTokenMatch(job.previewToken, providedToken)) {
+		return res.status(403).json({
+			error: 'Invalid or missing preview token.',
+			errorCode: 'PREVIEW_TOKEN_INVALID',
+		});
+	}
+	if (!job.encrypted) {
+		return res.json({ printCode: rawCode, numPages: job.numPages, encrypted: false });
+	}
+
+	const password = typeof req.body?.password === 'string' ? req.body.password : '';
+	if (!password || password.length > 256) {
+		unlockIpLimiter.record(clientIp);
+		unlockJobLimiter.record(rawCode);
+		return res.status(422).json({
+			error: 'Incorrect PDF password. Please try again.',
+			errorCode: 'PDF_PASSWORD_INVALID',
+		});
+	}
+
+	const filePath = path.join(uploadsDir, path.basename(job.filename || ''));
+	if (!fs.existsSync(filePath)) {
+		return res.status(404).json({ error: 'Print file is no longer available.' });
+	}
+
+	try {
+		const unlockedBuf = await decryptPdfBufferInMemory(filePath, password);
+		const pdfDoc = await PDFDocument.load(unlockedBuf);
+		const numPages = pdfDoc.getPageCount();
+		if (!Number.isInteger(numPages) || numPages < 1) {
+			return res.status(422).json({ error: 'Could not unlock PDF.', errorCode: 'PDF_PASSWORD_INVALID' });
+		}
+		fs.writeFileSync(filePath, unlockedBuf);
+		const latestCodes = readCodes();
+		if (!latestCodes[rawCode]) {
+			try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (_) {}
+			return res.status(404).json({ error: 'Print job expired or was removed.' });
+		}
+		latestCodes[rawCode].encrypted = false;
+		latestCodes[rawCode].numPages = numPages;
+		writeCodes(latestCodes);
+		return res.json({ printCode: rawCode, numPages, encrypted: false });
+	} catch (_) {
+		unlockIpLimiter.record(clientIp);
+		unlockJobLimiter.record(rawCode);
+		return res.status(422).json({
+			error: 'Incorrect PDF password. Please try again.',
+			errorCode: 'PDF_PASSWORD_INVALID',
+		});
+	}
+});
+
+// POST /job/:code/replace -> replace uploaded file in place while preserving printCode & previewToken
+app.post('/job/:code/replace', (req, res, next) => {
+	const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+	if (replaceLimiter.isLimited(clientIp)) {
+		return res.status(429).json({ error: 'Too many file replacements. Please wait and try again.' });
+	}
+	replaceLimiter.record(clientIp);
+	return next();
+}, (req, res, next) => {
+	upload.single('file')(req, res, (err) => {
+		if (!err) return next();
+		if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+			return res.status(413).json({ error: `File is too large. Maximum allowed size is ${MAX_UPLOAD_MB} MB.` });
+		}
+		return res.status(400).json({ error: err.message || 'Replace failed.' });
+	});
+}, async (req, res) => {
+	const rawCode = String(req.params.code || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Invalid print code.' });
+	}
+	const codes = readCodes();
+	const job = codes[rawCode];
+	if (!job) {
+		return res.status(404).json({ error: 'Print job not found or expired.' });
+	}
+	const providedToken = getMutatingPreviewToken(req);
+	if (!timingSafeTokenMatch(job.previewToken, providedToken)) {
+		return res.status(403).json({
+			error: 'Invalid or missing preview token.',
+			errorCode: 'PREVIEW_TOKEN_INVALID',
+		});
+	}
+	if (isJobBlockedFromMutation(rawCode, job)) {
+		return res.status(409).json({
+			error: 'Cannot replace file while payment is authorized or job is printing.',
+			errorCode: 'JOB_PAID_OR_PRINTING',
+		});
+	}
+	if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+		return res.status(400).json({ error: 'No replacement file uploaded.' });
+	}
+
+	let newFilePath = null;
+	try {
+		let pdfBuffer;
+		let numPages;
+		let isImage = false;
+		let isEncryptedPdf = false;
+		const mimetype = String(req.file.mimetype || '').toLowerCase();
+		const ext = path.extname(String(req.file.originalname || '')).toLowerCase();
+		const looksLikePdf = mimetype === 'application/pdf' || (mimetype === 'application/octet-stream' && ext === '.pdf');
+		const looksLikeHeif = isHeifMimeOrExt(mimetype, ext);
+		const looksLikeImage = isImageFile(mimetype) || looksLikeHeif || (mimetype === 'application/octet-stream' && ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'].includes(ext));
+
+		if (looksLikePdf) {
+			if (!hasPdfMagicBytes(req.file.buffer)) {
+				return res.status(400).json({ error: 'Invalid PDF file header. Please upload a valid PDF document.' });
+			}
+			pdfBuffer = req.file.buffer;
+			try {
+				const pdfDoc = await PDFDocument.load(pdfBuffer);
+				numPages = pdfDoc.getPageCount();
+			} catch (pdfErr) {
+				if (/encrypt/i.test(String(pdfErr?.message || ''))) {
+					numPages = 0;
+					isEncryptedPdf = true;
+				} else {
+					throw pdfErr;
+				}
+			}
+			if (!isEncryptedPdf && (!Number.isInteger(numPages) || numPages < 1)) {
+				return res.status(400).json({ error: 'This PDF contains no printable pages.' });
+			}
+		} else if (looksLikeImage) {
+			if (looksLikeHeif && !hasHeifMagicBytes(req.file.buffer)) {
+				return res.status(400).json({ error: 'Invalid HEIC/HEIF file header. Please upload a valid photo or export as JPG/PDF.' });
+			}
+			isImage = true;
+			pdfBuffer = Buffer.from(await convertImageToPdf(req.file.buffer));
+			numPages = 1;
+		} else if (OFFICE_DOC_EXTS.has(ext)) {
+			return res.status(400).json({
+				error: 'Office documents (.docx, .xlsx, .pptx, etc.) are not converted directly to protect your layout from font shifts. Please save/export as PDF and re-upload.',
+			});
+		} else {
+			return res.status(400).json({ error: 'Unsupported file type. Please upload a PDF or image (JPG, PNG, WebP, GIF, BMP, HEIC).' });
+		}
+
+		// Re-check mutation guard after async processing
+		const latestCodes = readCodes();
+		const latestJob = latestCodes[rawCode];
+		if (!latestJob) {
+			return res.status(404).json({ error: 'Print job not found or expired.' });
+		}
+		if (isJobBlockedFromMutation(rawCode, latestJob)) {
+			return res.status(409).json({
+				error: 'Cannot replace file while payment is authorized or job is printing.',
+				errorCode: 'JOB_PAID_OR_PRINTING',
+			});
+		}
+
+		const oldFilename = latestJob.filename;
+		const newFilename = `${Date.now()}-${rawCode}.pdf`;
+		const originalName = sanitizeOriginalName(req.file.originalname, newFilename);
+		newFilePath = path.join(uploadsDir, newFilename);
+		fs.writeFileSync(newFilePath, pdfBuffer);
+
+		latestJob.filename = newFilename;
+		latestJob.originalName = originalName;
+		latestJob.numPages = numPages;
+		latestJob.isImage = isImage;
+		latestJob.encrypted = isEncryptedPdf;
+		latestJob.tier1Edits = null;
+		latestCodes[rawCode] = latestJob;
+		writeCodes(latestCodes);
+
+		if (oldFilename && oldFilename !== newFilename) {
+			const oldPath = path.join(uploadsDir, path.basename(oldFilename));
+			try { if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath); } catch (_) {}
+		}
+		return res.json({
+			printCode: rawCode,
+			numPages,
+			originalName,
+			isImage,
+			encrypted: isEncryptedPdf,
+			previewToken: latestJob.previewToken,
+		});
+	} catch (err) {
+		if (newFilePath) {
+			try { if (fs.existsSync(newFilePath)) fs.unlinkSync(newFilePath); } catch (_) {}
+		}
+		console.error('Error replacing file:', err.message);
+		return res.status(500).json({ error: 'Failed to replace file.' });
+	}
+});
+
+// DELETE /job/:code -> instant zero-PII session purge ("Delete My File Now")
+app.delete('/job/:code', (req, res) => {
+	const rawCode = String(req.params.code || '').trim();
+	if (!/^\d{6}$/.test(rawCode)) {
+		return res.status(400).json({ error: 'Invalid print code.' });
+	}
+	const codes = readCodes();
+	const job = codes[rawCode];
+	if (!job) {
+		return res.status(404).json({ error: 'Print job not found or expired.' });
+	}
+	const providedToken = getMutatingPreviewToken(req);
+	if (!timingSafeTokenMatch(job.previewToken, providedToken)) {
+		return res.status(403).json({
+			error: 'Invalid or missing preview token.',
+			errorCode: 'PREVIEW_TOKEN_INVALID',
+		});
+	}
+	if (isJobBlockedFromMutation(rawCode, job)) {
+		return res.status(409).json({
+			error: 'Cannot delete while payment is authorized or job is printing.',
+			errorCode: 'JOB_PAID_OR_PRINTING',
+		});
+	}
+
+	const filePath = path.join(uploadsDir, path.basename(job.filename || ''));
+	try { if (job.filename && fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (_) {}
+	if (job.voucherCode && job.voucherReservationRef) {
+		store.releaseVoucherReservation(job.voucherCode, job.voucherReservationRef);
+	}
+	delete codes[rawCode];
+	writeCodes(codes);
+	recordDeletionAudit('user_deleted', { source: 'user_purge' });
+	return res.json({ purged: true });
+});
 
 // GET /preview/:code/:page -> token-scoped, rate-limited, no-store PNG preview of one page
 app.get('/preview/:code/:page', async (req, res) => {
@@ -1141,6 +1502,9 @@ app.get('/preview/:code/:page', async (req, res) => {
 	if (!timingSafeTokenMatch(job.previewToken, providedToken)) {
 		return res.status(403).json({ error: 'Invalid or missing preview token.' });
 	}
+	if (job.encrypted) {
+		return res.status(422).json({ error: 'Unlock PDF before previewing.', errorCode: 'PDF_ENCRYPTED' });
+	}
 	if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > job.numPages) {
 		return res.status(400).json({ error: `Page must be between 1 and ${job.numPages}.` });
 	}
@@ -1156,8 +1520,8 @@ app.get('/preview/:code/:page', async (req, res) => {
 			pageNumber: pageNum,
 			totalPages: job.numPages,
 			rotationDeg: normalizeRotation(req.query.rot),
-			fitMode: normalizeFitMode(req.query.fit),
-			orientation: normalizeOrientation(req.query.orient),
+			fitMode: normalizeFitMode(req.query.scaleMode || req.query.fit),
+			orientation: normalizeOrientation(req.query.orientation || req.query.orient),
 			paperSize: req.query.paper === 'legal' ? 'legal' : 'letter',
 		});
 		res.set({
@@ -1231,6 +1595,8 @@ app.post('/get-job-details', async (req, res) => {
 		alreadyPaid,
 		paymentReference: alreadyPaid ? paymentReference : null,
 		preferredOptions: job.preferredOptions || null,
+		tier1Edits: job.tier1Edits || null,
+		encrypted: Boolean(job.encrypted),
 		expiresAt,
 	});
 });
@@ -1289,21 +1655,33 @@ app.post('/create-payment-intent', async (req, res) => {
 		}
 	}
 
+	if (job.encrypted) {
+		return res.status(422).json({ error: 'Unlock this PDF before checkout.', errorCode: 'PDF_ENCRYPTED' });
+	}
 	const rawPageRange = req.body?.pageRange ?? 'all';
 	const parsedRange = parsePageRange(rawPageRange, job.numPages);
 	if (!parsedRange.valid) {
 		return res.status(400).json({ error: parsedRange.error });
 	}
+	const parsedRotations = validatePageRotations(req.body?.pageRotations, job.numPages);
+	if (!parsedRotations.valid) {
+		return res.status(400).json({ error: parsedRotations.error });
+	}
 	const rotationDeg = normalizeRotation(req.body?.rotationDeg);
+	const scaleMode = normalizeScaleMode(req.body?.scaleMode, req.body?.fitMode);
 	const fitMode = normalizeFitMode(req.body?.fitMode);
 	const orientation = normalizeOrientation(req.body?.orientation);
+	const duplexEdge = normalizeDuplexEdge(req.body?.duplexEdge);
 	const previewConfirmed = Boolean(req.body?.previewConfirmed);
 	const tier1Edits = {
 		pageRange: parsedRange.normalized,
 		selectedPageCount: parsedRange.pageCount,
 		rotationDeg,
+		pageRotations: parsedRotations.normalized,
+		scaleMode,
 		fitMode,
 		orientation,
+		duplexEdge,
 		previewConfirmed,
 	};
 	job.tier1Edits = tier1Edits;
@@ -1457,7 +1835,7 @@ app.post('/create-payment-intent', async (req, res) => {
 	}
 
 	try {
-		const idempotencyKey = `inkdrop:${rawCode}:${copies}:${isColor}:${paperSize}:${effectiveDuplex}:${totalCents}:${piAttempt}`;
+		const idempotencyKey = buildStripeIdempotencyKey({ code: rawCode, copies, isColor, paperSize, isDuplex: effectiveDuplex, duplexEdge, totalCents, piAttempt, tier1Edits });
 		const paymentIntent = await stripe.paymentIntents.create({
 			amount: totalCents,
 			currency: CURRENCY,
@@ -1469,6 +1847,7 @@ app.post('/create-payment-intent', async (req, res) => {
 				isColor: String(isColor),
 				paperSize,
 				isDuplex: String(effectiveDuplex),
+				duplexEdge,
 				subtotalCents: String(subtotalCents),
 				taxCents: String(taxCents),
 				totalCents: String(totalCents),
@@ -1586,7 +1965,7 @@ app.post('/print', async (req, res) => {
 		const printOptions = {
 			copies: parseInt(copies, 10) || 1,
 			paperSize: paperSize === 'legal' ? 'Legal' : 'Letter',
-			duplex: isDuplex === 'true' && job.numPages > 1 ? 'DuplexNoTumble' : 'None',
+			duplex: isDuplex === 'true' && job.numPages > 1 ? ((job.tier1Edits?.duplexEdge === 'short_edge' || metadata.duplexEdge === 'short_edge') ? 'DuplexTumble' : 'DuplexNoTumble') : 'None',
 			color: isColor === 'true' ? 'color' : 'monochrome',
 		};
 
@@ -1612,7 +1991,7 @@ app.post('/print', async (req, res) => {
 				pageRange: job.tier1Edits.pageRange,
 				rotationDeg: job.tier1Edits.rotationDeg,
 			});
-			pdfBuffer = edited.buffer;
+			pdfBuffer = await applyPerPageRotationsToPdf(edited.buffer, job.tier1Edits.pageRotations, edited.selectedPages);
 			printedPageCount = edited.pageCount;
 			if (printedPageCount <= 1 && printOptions.duplex !== 'None') {
 				printOptions.duplex = 'None';
@@ -1831,6 +2210,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+	validatePageRotations,
+	buildStripeIdempotencyKey,
 	app,
 	store,
 	parsePromoVouchers,

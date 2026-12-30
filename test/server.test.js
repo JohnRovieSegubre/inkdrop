@@ -2005,3 +2005,199 @@ describe('Admin Ops Dashboard backend endpoints', () => {
 		assert.match(indexHtml, /waived/);
 	});
 });
+
+describe('Wave 1 Print Controls backend (contract v2)', () => {
+	it('validates pageRotations strictly and bounds Stripe idempotencyKey to <=255 chars', () => {
+		const { validatePageRotations, buildStripeIdempotencyKey } = require('../server');
+		assert.deepEqual(validatePageRotations(undefined, 5), { valid: true, normalized: {} });
+		assert.deepEqual(validatePageRotations({ '1': 90, '3': 0, '5': 270 }, 5), {
+			valid: true,
+			normalized: { '1': 90, '5': 270 },
+		});
+		assert.equal(validatePageRotations([90], 5).valid, false);
+		assert.equal(validatePageRotations({ '6': 90 }, 5).valid, false);
+		assert.equal(validatePageRotations({ '1': 45 }, 5).valid, false);
+		assert.equal(validatePageRotations(JSON.parse('{"__proto__":90}'), 5).valid, false);
+
+		const bigRot = {};
+		for (let i = 1; i <= 100; i += 1) bigRot[String(i)] = 90;
+		const key = buildStripeIdempotencyKey({
+			code: '123456',
+			copies: 2,
+			isColor: true,
+			paperSize: 'legal',
+			isDuplex: true,
+			duplexEdge: 'short_edge',
+			totalCents: 999,
+			piAttempt: 1,
+			tier1Edits: { pageRange: '1-100', pageRotations: bigRot, scaleMode: 'actual_size', orientation: 'landscape' },
+		});
+		assert.ok(key.length <= 255, `idempotencyKey too long: ${key.length}`);
+	});
+
+	it('enforces 403 PREVIEW_TOKEN_INVALID, 409 JOB_PAID_OR_PRINTING, replace, and instant purge', async () => {
+		const { PDFDocument } = require('pdf-lib');
+		const doc = await PDFDocument.create();
+		doc.addPage([612, 792]);
+		doc.addPage([612, 792]);
+		const pdfBytes = await doc.save();
+
+		const fd = new FormData();
+		fd.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'wave1.pdf');
+		const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd });
+		assert.equal(upRes.status, 200);
+		const up = await upRes.json();
+		assert.equal(up.encrypted, false);
+		assert.equal(up.numPages, 2);
+
+		// 403 on wrong/missing token (unlock, replace, DELETE)
+		const badDel = await fetch(`${baseUrl}/job/${up.printCode}`, {
+			method: 'DELETE',
+			headers: { 'X-Preview-Token': 'wrong-token' },
+		});
+		assert.equal(badDel.status, 403);
+		assert.equal((await badDel.json()).errorCode, 'PREVIEW_TOKEN_INVALID');
+
+		const badUnlock = await fetch(`${baseUrl}/job/${up.printCode}/unlock`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ previewToken: 'wrong-token', password: 'secret' }),
+		});
+		assert.equal(badUnlock.status, 403);
+		assert.equal((await badUnlock.json()).errorCode, 'PREVIEW_TOKEN_INVALID');
+
+		// 400 on invalid pageRotations during checkout
+		const badRot = await fetch(`${baseUrl}/create-payment-intent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: up.printCode, copies: 1, paperSize: 'letter', pageRotations: { '99': 90 } }),
+		});
+		assert.equal(badRot.status, 400);
+
+		// Replace file preserves code and updates numPages
+		const doc1 = await PDFDocument.create();
+		doc1.addPage([612, 792]);
+		const pdf1Bytes = await doc1.save();
+		const repFd = new FormData();
+		repFd.append('file', new Blob([pdf1Bytes], { type: 'application/pdf' }), 'replaced.pdf');
+		repFd.append('previewToken', up.previewToken);
+		const repRes = await fetch(`${baseUrl}/job/${up.printCode}/replace`, {
+			method: 'POST',
+			headers: { 'X-Preview-Token': up.previewToken },
+			body: repFd,
+		});
+		assert.equal(repRes.status, 200);
+		const rep = await repRes.json();
+		assert.equal(rep.printCode, up.printCode);
+		assert.equal(rep.numPages, 1);
+
+		// 409 when paymentAuthorized === true
+		const codes = store.readAllJobs();
+		codes[up.printCode].paymentAuthorized = true;
+		store.writeAllJobs(codes);
+		const blockedDel = await fetch(`${baseUrl}/job/${up.printCode}`, {
+			method: 'DELETE',
+			headers: { 'X-Preview-Token': up.previewToken },
+		});
+		assert.equal(blockedDel.status, 409);
+		assert.equal((await blockedDel.json()).errorCode, 'JOB_PAID_OR_PRINTING');
+
+		// Clear flag and purge cleanly
+		const codes2 = store.readAllJobs();
+		delete codes2[up.printCode].paymentAuthorized;
+		store.writeAllJobs(codes2);
+		const delRes = await fetch(`${baseUrl}/job/${up.printCode}`, {
+			method: 'DELETE',
+			headers: { 'X-Preview-Token': up.previewToken },
+		});
+		assert.equal(delRes.status, 200);
+		assert.equal((await delRes.json()).purged, true);
+
+		const afterLookup = await fetch(`${baseUrl}/get-job-details`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ printCode: up.printCode }),
+		});
+		assert.equal(afterLookup.status, 404);
+	});
+
+	it('accepts encrypted PDF upload, unlocks in memory via qpdf, and rate-limits repeated bad passwords', async () => {
+		const fs = require('fs');
+		const os = require('os');
+		const path = require('path');
+		const { execFileSync } = require('child_process');
+		const { PDFDocument } = require('pdf-lib');
+
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inkdrop-enc-test-'));
+		const plainPath = path.join(tmpDir, 'plain.pdf');
+		const encPath = path.join(tmpDir, 'enc.pdf');
+		try {
+			const doc = await PDFDocument.create();
+			doc.addPage([612, 792]);
+			fs.writeFileSync(plainPath, await doc.save());
+			execFileSync('qpdf', ['--encrypt', 'testpass123', 'ownerpass', '256', '--', plainPath, encPath]);
+			const encBytes = fs.readFileSync(encPath);
+
+			const fd = new FormData();
+			fd.append('file', new Blob([encBytes], { type: 'application/pdf' }), 'secret.pdf');
+			const upRes = await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd });
+			assert.equal(upRes.status, 200);
+			const up = await upRes.json();
+			assert.equal(up.encrypted, true);
+			assert.equal(up.numPages, 0);
+
+			// Preview & checkout blocked while locked
+			const prevLocked = await fetch(`${baseUrl}/preview/${up.printCode}/1?token=${up.previewToken}`);
+			assert.equal(prevLocked.status, 422);
+			assert.equal((await prevLocked.json()).errorCode, 'PDF_ENCRYPTED');
+
+			// Wrong password returns 422 without leaking password
+			const wrongRes = await fetch(`${baseUrl}/job/${up.printCode}/unlock`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ previewToken: up.previewToken, password: 'wrong-password-xyz' }),
+			});
+			assert.equal(wrongRes.status, 422);
+			const wrongBody = await wrongRes.json();
+			assert.equal(wrongBody.errorCode, 'PDF_PASSWORD_INVALID');
+			assert.ok(!JSON.stringify(wrongBody).includes('wrong-password-xyz'));
+
+			// Valid password unlocks and reveals numPages
+			const okRes = await fetch(`${baseUrl}/job/${up.printCode}/unlock`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ previewToken: up.previewToken, password: 'testpass123' }),
+			});
+			assert.equal(okRes.status, 200);
+			const okBody = await okRes.json();
+			assert.equal(okBody.encrypted, false);
+			assert.equal(okBody.numPages, 1);
+
+			// Rate-limit test on a second encrypted job (5 bad attempts -> 429)
+			const fd2 = new FormData();
+			fd2.append('file', new Blob([encBytes], { type: 'application/pdf' }), 'secret2.pdf');
+			const up2 = await (await fetch(`${baseUrl}/upload`, { method: 'POST', body: fd2 })).json();
+			for (let i = 0; i < 5; i += 1) {
+				const r = await fetch(`${baseUrl}/job/${up2.printCode}/unlock`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ previewToken: up2.previewToken, password: `bad-${i}` }),
+				});
+				assert.equal(r.status, 422);
+			}
+			const limited = await fetch(`${baseUrl}/job/${up2.printCode}/unlock`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ previewToken: up2.previewToken, password: 'testpass123' }),
+			});
+			assert.equal(limited.status, 429);
+			assert.equal((await limited.json()).errorCode, 'UNLOCK_RATE_LIMITED');
+
+			// Clean up both jobs
+			await fetch(`${baseUrl}/job/${up.printCode}`, { method: 'DELETE', headers: { 'X-Preview-Token': up.previewToken } });
+			await fetch(`${baseUrl}/job/${up2.printCode}`, { method: 'DELETE', headers: { 'X-Preview-Token': up2.previewToken } });
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
