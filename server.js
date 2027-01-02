@@ -90,6 +90,10 @@ function parseTrustProxy(val) {
 	return raw;
 }
 
+if (MOCK_PAYMENTS && /^sk_live_/.test((process.env.STRIPE_SECRET_KEY || '').trim())) {
+	console.error('Fatal: MOCK_PAYMENTS=true cannot be used with a live STRIPE_SECRET_KEY.');
+	process.exit(1);
+}
 if (MOCK_PAYMENTS) {
 	console.warn('Notice: MOCK_PAYMENTS=true — kiosk payments will run in local demo mode (no Stripe calls).');
 } else if (!hasRealStripeSecretKey()) {
