@@ -214,20 +214,7 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 		}
 	}
 
-	function mirrorLegacyJson(codesMap) {
-		if (!legacyJsonPath) return;
-		try {
-			const tmp = `${legacyJsonPath}.${process.pid}.${Date.now()}.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify(codesMap, null, 2), 'utf8');
-			fs.renameSync(tmp, legacyJsonPath);
-			lastLegacyMtimeMs = fs.statSync(legacyJsonPath).mtimeMs;
-		} catch (_) {
-			// Best-effort mirror when legacy path is configured
-		}
-	}
-
 	function readAllJobs() {
-		syncLegacyJsonIfModified();
 		const rows = db.prepare('SELECT * FROM jobs').all();
 		const map = {};
 		for (const row of rows) {
@@ -253,11 +240,9 @@ function createStore({ dbPath, legacyJsonPath = null } = {}) {
 			db.exec('ROLLBACK');
 			throw err;
 		}
-		mirrorLegacyJson(codesMap || {});
 	}
 
 	function acquirePrintLock(code, nowMs = Date.now(), staleMs = STALE_PRINT_LOCK_MS) {
-		syncLegacyJsonIfModified();
 		const staleCutoff = nowMs - staleMs;
 		const res = db.prepare(`
 			UPDATE jobs

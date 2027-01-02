@@ -279,7 +279,6 @@ describe('InkDrop HTTP endpoints', () => {
 	});
 
 	it('protects paid unprinted jobs from normal TTL cleanup while purging unpaid and >24h paid jobs', () => {
-		const codesFile = process.env.INKDROP_CODES_FILE;
 		const uploadsDir = process.env.INKDROP_UPLOADS_DIR;
 		const now = Date.now();
 		const threeHoursAgo = now - 3 * 60 * 60 * 1000;
@@ -292,7 +291,7 @@ describe('InkDrop HTTP endpoints', () => {
 		};
 		for (const fp of Object.values(files)) fs.writeFileSync(fp, '%PDF-1.4\n%%EOF');
 
-		const existing = fs.existsSync(codesFile) ? JSON.parse(fs.readFileSync(codesFile, 'utf8') || '{}') : {};
+		const existing = store.readAllJobs();
 		existing['900001'] = { filename: 'unpaid-expired.pdf', originalName: 'u.pdf', numPages: 1, createdAt: threeHoursAgo };
 		existing['900002'] = {
 			filename: 'paid-protected.pdf',
@@ -314,11 +313,11 @@ describe('InkDrop HTTP endpoints', () => {
 			paymentIntentId: 'pi_test_OLD999',
 			paymentReference: 'OLD999',
 		};
-		fs.writeFileSync(codesFile, JSON.stringify(existing, null, 2));
+		store.writeAllJobs(existing);
 
 		cleanupExpiredJobs();
 
-		const after = JSON.parse(fs.readFileSync(codesFile, 'utf8'));
+		const after = store.readAllJobs();
 		assert.equal('900001' in after, false, 'Unpaid expired job should be removed');
 		assert.equal(fs.existsSync(files.unpaidExpired), false);
 
@@ -331,19 +330,18 @@ describe('InkDrop HTTP endpoints', () => {
 
 		// Clean up test entry
 		delete after['900002'];
-		fs.writeFileSync(codesFile, JSON.stringify(after, null, 2));
+		store.writeAllJobs(after);
 		if (fs.existsSync(files.paidProtected)) fs.unlinkSync(files.paidProtected);
 	});
 
 	it('surfaces alreadyPaid and paymentReference on /get-job-details and blocks double payment with 409', async () => {
-		const codesFile = process.env.INKDROP_CODES_FILE;
 		const uploadsDir = process.env.INKDROP_UPLOADS_DIR;
 		const fp = path.join(uploadsDir, 'already-paid-retry.pdf');
 		const doc = await PDFDocument.create();
 		doc.addPage([612, 792]);
 		fs.writeFileSync(fp, await doc.save());
 
-		const existing = fs.existsSync(codesFile) ? JSON.parse(fs.readFileSync(codesFile, 'utf8') || '{}') : {};
+		const existing = store.readAllJobs();
 		existing['888777'] = {
 			filename: 'already-paid-retry.pdf',
 			originalName: 'boarding-pass.pdf',
@@ -355,7 +353,7 @@ describe('InkDrop HTTP endpoints', () => {
 			paymentReference: '888777',
 			printOptions: { copies: '1', isColor: 'false', paperSize: 'letter', isDuplex: 'false' },
 		};
-		fs.writeFileSync(codesFile, JSON.stringify(existing, null, 2));
+		store.writeAllJobs(existing);
 
 		const details = await fetch(`${baseUrl}/get-job-details`, {
 			method: 'POST',
@@ -1047,7 +1045,7 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 	});
 
 	it('voids stuck requires_capture PaymentIntents older than 24h via sweepStuckPreAuths', async () => {
-		const codes = fs.existsSync(process.env.INKDROP_CODES_FILE) ? JSON.parse(fs.readFileSync(process.env.INKDROP_CODES_FILE, 'utf8')) : {};
+		const codes = store.readAllJobs();
 		const oldTs = Date.now() - 25 * 60 * 60 * 1000;
 		codes['888777'] = {
 			filename: 'stuck-test.pdf',
@@ -1060,7 +1058,7 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 			printed: false,
 			paymentIntentId: 'pi_live_stuck_test_1',
 		};
-		fs.writeFileSync(process.env.INKDROP_CODES_FILE, JSON.stringify(codes, null, 2), 'utf8');
+		store.writeAllJobs(codes);
 
 		const cancelledIds = [];
 		const fakeStripe = {
@@ -1081,11 +1079,11 @@ describe('Sprint 2 Pilot-Must bundle', () => {
 		assert.equal(sweepRes.voided, 1);
 		assert.deepEqual(cancelledIds, ['pi_live_stuck_test_1']);
 
-		const updated = JSON.parse(fs.readFileSync(process.env.INKDROP_CODES_FILE, 'utf8'));
-		assert.equal(updated['888777'].paymentAuthorized, false);
+		const updated = store.readAllJobs();
+		assert.equal(Boolean(updated['888777'].paymentAuthorized), false);
 		assert.equal(updated['888777'].lastPaymentEvent, 'preauth_auto_voided');
 		delete updated['888777'];
-		fs.writeFileSync(process.env.INKDROP_CODES_FILE, JSON.stringify(updated, null, 2), 'utf8');
+		store.writeAllJobs(updated);
 	});
 
 	it('ships printable zero-CDN placard.html and phone-side pricing preview + HEIC accept on index.html', () => {
